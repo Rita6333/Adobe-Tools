@@ -706,6 +706,52 @@
     gap: 8px;
   }
 
+  .hero-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .mode-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--seg-track);
+    border: 1px solid var(--border);
+  }
+
+  .mode-pill-btn {
+    height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background-color 0.18s ease, color 0.18s ease;
+  }
+  .mode-pill-btn:hover { color: var(--ink); }
+  .mode-pill-btn.active {
+    background: var(--seg-active-bg);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-pill);
+  }
+  .mode-pill-btn.active.ai-accent {
+    color: var(--emerald);
+  }
+
   .status-chip {
     display: inline-flex;
     align-items: center;
@@ -1830,7 +1876,7 @@
       <span class="brand-name">Adobe Tools</span>
       <span class="brand-author">by RITA</span>
       <button id="btnVersionPill" class="brand-version" type="button" title="当前版本 · 点击检查更新" onclick="openUpdateModal()">
-        <span id="txtAppVersion">v2.2.2</span>
+        <span id="txtAppVersion">v2.3.0</span>
         <span id="dotVersionUpdate" class="update-dot"></span>
       </button>
     </div>
@@ -1885,9 +1931,15 @@
         </button>
 
         <div class="hero-info">
-          <div class="status-chip">
-            <span class="dot"></span>
-            <span id="heroChipText">正在检测系统状态...</span>
+          <div class="hero-top-row">
+            <div class="status-chip">
+              <span class="dot"></span>
+              <span id="heroChipText">正在检测系统状态...</span>
+            </div>
+            <div class="mode-pills" role="group" aria-label="拦截模式切换">
+              <button id="modeBtnStrict" class="mode-pill-btn active" type="button" title="拦截全部 Adobe 主程序与后台校验组件（适合不用 AI 插件、纯离线使用）" onclick="setAiPluginMode(false)">彻底断网</button>
+              <button id="modeBtnAi" class="mode-pill-btn ai-accent" type="button" title="放行 PS/PR/AE 主程序及 CEPHtmlEngine 插件联网，仅拦截正版弹窗域名与后台校验进程（支持 StartAI / ComfyUI / SD / 创成式填充等）" onclick="setAiPluginMode(true)">AI 插件兼容</button>
+            </div>
           </div>
           <h1 id="heroTitle" class="hero-title">Adobe 联网尚未拦截</h1>
           <p id="heroDesc" class="hero-desc">正在扫描本地 Adobe 安装目录、系统 hosts 及后台正版校验组件...</p>
@@ -2021,8 +2073,9 @@
           </button>
         </div>
         <div class="footer-right">
+          <button class="footer-action-link" type="button" title="自动检查并修复断网异常规则、默认出站策略与 DNS 残留" onclick="triggerNetworkRepair()">网络急救</button>
           <button class="footer-action-link" type="button" onclick="openUpdateModal()">检查更新</button>
-          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">20项自检</button>
+          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">21项自检</button>
           <button class="footer-action-link" type="button" onclick="sendCmd('openStateDir')">状态目录</button>
           <button class="footer-action-link" type="button" onclick="toggleDrawer(true)">执行日志</button>
         </div>
@@ -2156,7 +2209,10 @@
   </div>
   <div id="logContainer" class="drawer-body"></div>
   <div class="drawer-foot">
-    <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">运行 20 项自检</button>
+    <div style="display:flex; gap:6px;">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">运行 21 项自检</button>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerNetworkRepair()">网络急救</button>
+    </div>
     <div style="display:flex; gap:6px;">
       <button class="btn btn-ghost btn-sm" type="button" onclick="copyLogs()">复制</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="clearLogs()">清空</button>
@@ -2198,9 +2254,9 @@
       <div class="update-hero">
         <div class="update-hero-top">
           <div class="update-ver-flow">
-            <span id="updCurVer" class="update-ver-tag">v2.2.2</span>
+            <span id="updCurVer" class="update-ver-tag">v2.3.0</span>
             <span id="updArrow" style="color:var(--ink-muted); display:none;">→</span>
-            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.2.2</span>
+            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.3.0</span>
           </div>
           <span id="updStatusPill" class="layer-pill">等待检查</span>
         </div>
@@ -2262,8 +2318,10 @@
   let isProtectedNow = null;
   let activeTabIndex = 0;
 
-  let appVersion = "2.2.2";
+  let appVersion = "2.3.0";
   let appPlatform = "windows";
+  let aiPluginMode = false;
+  let aiModeInitializedFromHost = false;
   let updateState = null;
   let updateConfig = { autoCheck: true, ignoredVersion: "", lastChecked: "" };
   let autoCheckScheduled = false;
@@ -2714,18 +2772,44 @@
     triggerApply();
   }
 
+  function setAiPluginMode(enabled, silent = false) {
+    aiPluginMode = !!enabled;
+    try { localStorage.setItem("anb-ai-mode", aiPluginMode ? "1" : "0"); } catch {}
+    const bStrict = document.getElementById("modeBtnStrict");
+    const bAi = document.getElementById("modeBtnAi");
+    if (bStrict) bStrict.classList.toggle("active", !aiPluginMode);
+    if (bAi) bAi.classList.toggle("active", aiPluginMode);
+    const lblApply = document.getElementById("btnApplyLabel");
+    if (lblApply && !isProtectedNow) {
+      lblApply.textContent = aiPluginMode ? "开启 AI 插件兼容防弹窗" : "开启三层断网拦截";
+    }
+    if (!silent) {
+      showToast(aiPluginMode
+        ? "已切换：AI 插件兼容模式（放行 PS/PR/AE 及插件联网，点应用按钮生效）"
+        : "已切换：彻底断网模式（拦截全部 Adobe 联网，点应用按钮生效）");
+      renderMihomoPreview();
+    }
+  }
+
   function triggerApply() {
-    setBusy(true, "正在建立三层断网拦截...");
+    setBusy(true, aiPluginMode ? "正在应用 AI 插件兼容防弹窗策略..." : "正在建立三层断网拦截...");
     sendCmd("apply", {
       skipHosts: !document.getElementById("chkHosts").checked,
       skipServices: !document.getElementById("chkServices").checked,
-      includeInbound: document.getElementById("chkInbound").checked
+      includeInbound: document.getElementById("chkInbound").checked,
+      aiPluginMode: aiPluginMode
     });
   }
 
   function triggerRevert() {
     setBusy(true, "正在还原全部拦截配置...");
     sendCmd("revert");
+  }
+
+  function triggerNetworkRepair() {
+    toggleDrawer(true);
+    setBusy(true, "正在执行网络诊断与急救...");
+    sendCmd("repairNetwork");
   }
 
   function triggerSelfTest() {
@@ -2869,13 +2953,31 @@
     return mihomoAdobeProcTokens.some(tok => low.includes(tok));
   }
 
+  const mihomoAiAllowedProcs = new Set([
+    "photoshop.exe", "illustrator.exe", "afterfx.exe", "adobe premiere pro.exe",
+    "acrobat.exe", "indesign.exe", "lightroom.exe", "lightroomclassic.exe",
+    "audition.exe", "adobe media encoder.exe", "animate.exe", "bridge.exe",
+    "cephtmlengine.exe", "dynamiclinkmanager.exe", "dynamiclinkmediaserver.exe"
+  ]);
+  const mihomoAiPreservedDomains = new Set([
+    "adobe.io", "adobelogin.com", "ims-na1.adobelogin.com", "ims-prod06.adobelogin.com",
+    "ims-prod07.adobelogin.com", "adobeid-na1.services.adobe.com", "auth.services.adobe.com",
+    "federatedid-na1.services.adobe.com", "na1r.services.adobe.com", "creativesdk.adobe.com",
+    "cc-collab-api.adobe.io", "continuity.adobe.io", "cc-cdn.adobe.com", "ccd.storage.adobe.io"
+  ]);
+
   function getMergedMihomoData() {
+    const activeSuffixes = aiPluginMode
+      ? mihomoDomainSuffixes.filter(s => s !== "adobe.io" && s !== "adobelogin.com")
+      : [...mihomoDomainSuffixes];
     const domSet = new Set();
     domainCategories.forEach(cat => cat.items.forEach(d => domSet.add(d.toLowerCase())));
     mihomoExtraDomains.forEach(d => domSet.add(d.toLowerCase()));
-    mihomoDomainSuffixes.forEach(d => domSet.add(d.toLowerCase()));
+    activeSuffixes.forEach(d => domSet.add(d.toLowerCase()));
     parseCustomDomainsList().forEach(d => domSet.add(d));
-    const domains = Array.from(domSet).sort();
+    const domains = Array.from(domSet)
+      .filter(d => !aiPluginMode || !mihomoAiPreservedDomains.has(d))
+      .sort();
 
     const seenProc = new Set();
     const winProcs = [];
@@ -2883,6 +2985,7 @@
       const t = String(name || "").trim();
       if (!t) return;
       const low = t.toLowerCase();
+      if (aiPluginMode && mihomoAiAllowedProcs.has(low)) return;
       if (!seenProc.has(low)) {
         seenProc.add(low);
         winProcs.push(t);
@@ -2896,23 +2999,26 @@
     });
 
     const macProcs = [...mihomoDefaultProcsMac];
-    (allExes || []).forEach(item => {
-      if (item && item.name && String(item.name).toLowerCase().endsWith(".app")) {
-        const stem = item.name.slice(0, -4);
-        if (isSafeMihomoProcName(stem) && !seenProc.has(stem.toLowerCase()) && !macProcs.some(m => m.toLowerCase() === stem.toLowerCase())) {
-          macProcs.push(stem);
+    if (!aiPluginMode) {
+      (allExes || []).forEach(item => {
+        if (item && item.name && String(item.name).toLowerCase().endsWith(".app")) {
+          const stem = item.name.slice(0, -4);
+          if (isSafeMihomoProcName(stem) && !seenProc.has(stem.toLowerCase()) && !macProcs.some(m => m.toLowerCase() === stem.toLowerCase())) {
+            macProcs.push(stem);
+          }
         }
-      }
-    });
+      });
+    }
 
-    return { domains, winProcs, macProcs };
+    return { domains, winProcs, macProcs, activeSuffixes };
   }
 
   function generateMihomoText(fmt) {
-    const { domains, winProcs, macProcs } = getMergedMihomoData();
+    const { domains, winProcs, macProcs, activeSuffixes } = getMergedMihomoData();
+    const modeTag = aiPluginMode ? "（AI 插件兼容模式：已放行主程序与登录根域）" : "（彻底断网模式）";
     if (fmt === "domain-yaml") {
       return [
-        "# Adobe Tools - Mihomo / Clash.Meta 域名规则集 (behavior: domain)",
+        `# Adobe Tools - Mihomo / Clash.Meta 域名规则集 ${modeTag} (behavior: domain)`,
         "# 可用于 rule-providers (behavior: domain) 或 dns.fake-ip-filter",
         "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-domain.yaml",
         "",
@@ -2922,12 +3028,12 @@
     }
     if (fmt === "classical-list") {
       return [
-        "# Adobe Tools - 通用防侧漏规则列表 (behavior: classical, format: text)",
+        `# Adobe Tools - 通用防侧漏规则列表 ${modeTag} (behavior: classical, format: text)`,
         "# 适用: Mihomo (format: text) / Clash / Surge / Quantumult X",
         "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.list",
         "",
         "# 通配符域名后缀",
-        ...mihomoDomainSuffixes.map(s => `DOMAIN-SUFFIX,${s}`),
+        ...activeSuffixes.map(s => `DOMAIN-SUFFIX,${s}`),
         "",
         "# 高危关键词匹配",
         ...mihomoDomainKeywords.map(k => `DOMAIN-KEYWORD,${k}`),
@@ -2969,14 +3075,14 @@
       ].join("\n");
     }
     return [
-      "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 (behavior: classical)",
+      `# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 ${modeTag} (behavior: classical)`,
       "# 仓库地址: https://github.com/Rita6333/Adobe-Tools",
       "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.yaml",
       "# 建议动作: REJECT 或 REJECT-DROP（配合 dns.use-system-hosts: true 防止 TUN / Fake-IP / 系统代理侧漏）",
       "",
       "payload:",
       "  # ==================== 通配符域名后缀 ====================",
-      ...mihomoDomainSuffixes.map(s => `  - 'DOMAIN-SUFFIX,${s}'`),
+      ...activeSuffixes.map(s => `  - 'DOMAIN-SUFFIX,${s}'`),
       "",
       "  # ==================== 高危关键词匹配 ====================",
       ...mihomoDomainKeywords.map(k => `  - 'DOMAIN-KEYWORD,${k}'`),
@@ -3104,20 +3210,24 @@
     }
 
     const orbIcon = document.getElementById("orbIcon");
+    if (typeof s.aiPluginMode === "boolean" && !aiModeInitializedFromHost) {
+      aiModeInitializedFromHost = true;
+      setAiPluginMode(s.aiPluginMode, true);
+    }
     if (fwOn && hostsOn) {
-      document.getElementById("heroChipText").textContent = "三层防护运行中";
-      document.getElementById("heroTitle").textContent = "Adobe 全家桶已断网保护";
+      document.getElementById("heroChipText").textContent = aiPluginMode ? "AI 插件兼容防护中" : "三层防护运行中";
+      document.getElementById("heroTitle").textContent = aiPluginMode ? "已防弹窗 · AI 插件正常联网" : "Adobe 全家桶已断网保护";
       document.getElementById("btnApplyLabel").textContent = "重新应用拦截";
       orbIcon.innerHTML = '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>';
     } else if (fwOn || hostsOn) {
-      document.getElementById("heroChipText").textContent = "部分防护已启用";
-      document.getElementById("heroTitle").textContent = "已启用部分断网拦截";
-      document.getElementById("btnApplyLabel").textContent = "补全三层拦截";
+      document.getElementById("heroChipText").textContent = aiPluginMode ? "AI 插件兼容防护中" : "部分防护已启用";
+      document.getElementById("heroTitle").textContent = aiPluginMode ? "已启用 AI 插件防弹窗拦截" : "已启用部分断网拦截";
+      document.getElementById("btnApplyLabel").textContent = aiPluginMode ? "刷新防弹窗规则" : "补全三层拦截";
       orbIcon.innerHTML = '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/>';
     } else {
       document.getElementById("heroChipText").textContent = "防护未开启";
       document.getElementById("heroTitle").textContent = "Adobe 联网尚未拦截";
-      document.getElementById("btnApplyLabel").textContent = "开启三层断网拦截";
+      document.getElementById("btnApplyLabel").textContent = aiPluginMode ? "开启 AI 插件兼容防弹窗" : "开启三层断网拦截";
       orbIcon.innerHTML = '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="9" y1="9" x2="15" y2="15"/>';
     }
 
@@ -3291,6 +3401,9 @@
     }
     let savedTheme = "light";
     try { savedTheme = localStorage.getItem("anb-theme") || "light"; } catch {}
+    try {
+      if (localStorage.getItem("anb-ai-mode") === "1") setAiPluginMode(true, true);
+    } catch {}
     applyTheme(savedTheme, false);
     initBuiltinDomains();
     requestAnimationFrame(() => moveSegIndicator(0));

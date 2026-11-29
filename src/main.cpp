@@ -223,7 +223,7 @@ static bool JsonGetBool(const std::string& json, const std::string& key, bool de
 // Constants & Built-in Domains
 // ============================================================================
 
-static const char* kAppVersion             = "2.2.2";
+static const char* kAppVersion             = "2.3.0";
 static const char* kGitHubRepo             = "Rita6333/Adobe-Tools";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
@@ -383,6 +383,7 @@ static fs::path GetStateDir() {
 static fs::path GetStateFilePath() { return GetStateDir() / L"state.json"; }
 static fs::path GetHostsBackupPath() { return GetStateDir() / L"hosts.original"; }
 static fs::path GetCloudDomainsPath() { return GetStateDir() / L"cloud-domains.txt"; }
+static fs::path GetModeFilePath() { return GetStateDir() / L"mode.txt"; }
 static fs::path GetCustomDomainsPath() { return GetAppDir() / L"adobe-domains.txt"; }
 
 static fs::path GetSystemHostsPath() {
@@ -469,6 +470,14 @@ static bool WriteFileUtf8(const fs::path& p, const std::string& content) {
     } catch (...) {
         return false;
     }
+}
+
+static bool LoadSavedAiPluginMode() {
+    return ToLowerAscii(Trim(ReadFileUtf8(GetModeFilePath()))) == "ai-plugin";
+}
+
+static void SaveAiPluginMode(bool aiMode) {
+    WriteFileUtf8(GetModeFilePath(), aiMode ? "ai-plugin\r\n" : "strict\r\n");
 }
 
 // ============================================================================
@@ -651,14 +660,67 @@ static std::string StripHostsBlock(const std::string& content, bool* outModified
     return joined;
 }
 
+static bool IsAiPluginPreservedDomain(const std::string& rawDomain) {
+    std::string d = ToLowerAscii(Trim(rawDomain));
+    static const char* kPreserved[] = {
+        "adobe.io",
+        "adobelogin.com",
+        "ims-na1.adobelogin.com",
+        "ims-prod06.adobelogin.com",
+        "ims-prod07.adobelogin.com",
+        "adobeid-na1.services.adobe.com",
+        "auth.services.adobe.com",
+        "federatedid-na1.services.adobe.com",
+        "na1r.services.adobe.com",
+        "creativesdk.adobe.com",
+        "cc-collab-api.adobe.io",
+        "continuity.adobe.io",
+        "cc-cdn.adobe.com",
+        "ccd.storage.adobe.io"
+    };
+    for (const char* p : kPreserved) {
+        if (d == p) return true;
+    }
+    return false;
+}
+
+static std::vector<std::string> FilterDomainsForAiPluginMode(const std::vector<std::string>& domains) {
+    std::vector<std::string> out;
+    out.reserve(domains.size());
+    for (const auto& d : domains) {
+        if (!IsAiPluginPreservedDomain(d)) out.push_back(d);
+    }
+    return out;
+}
+
 static std::string BuildHostsBlock(const std::vector<std::string>& domains) {
+    std::vector<std::string> clean;
+    clean.reserve(domains.size());
+    for (const auto& d : domains) {
+        std::string t = ToLowerAscii(Trim(d));
+        if (!t.empty()) clean.push_back(t);
+    }
+
     std::ostringstream oss;
     oss << kHostsBeginPrimary << "\r\n";
     oss << "# Added by Zaka Adobe Network Block. Delete this block to undo.\r\n";
-    for (const auto& d : domains) {
-        if (d.empty()) continue;
-        oss << "0.0.0.0 " << d << "\r\n";
-        oss << "::1 " << d << "\r\n";
+    if (clean.size() <= 200) {
+        for (const auto& d : clean) {
+            oss << "0.0.0.0 " << d << "\r\n";
+            oss << "::1 " << d << "\r\n";
+        }
+    } else {
+        // Compact 9-hosts-per-line RFC packing so Windows Dnscache parses 7500+ cloud domains instantaneously without stalling DNS
+        const size_t kPerLine = 9;
+        for (size_t i = 0; i < clean.size(); i += kPerLine) {
+            size_t end = std::min(clean.size(), i + kPerLine);
+            oss << "0.0.0.0";
+            for (size_t j = i; j < end; ++j) oss << " " << clean[j];
+            oss << "\r\n";
+            oss << "::1";
+            for (size_t j = i; j < end; ++j) oss << " " << clean[j];
+            oss << "\r\n";
+        }
     }
     oss << kHostsEndPrimary << "\r\n";
     return oss.str();
@@ -744,12 +806,14 @@ static bool PathStartsWithDirW(const std::wstring& pathLower, const std::wstring
 }
 
 static bool HasAdobeProductTokenW(const std::wstring& lowerText) {
+    // Only unambiguous Adobe names — avoid generic words like "bridge", "animate", "dimension" alone
     static const wchar_t* kTokens[] = {
         L"adobe", L"photoshop", L"premiere", L"after effects", L"afterfx",
         L"illustrator", L"acrobat", L"indesign", L"lightroom", L"audition",
-        L"animate", L"media encoder", L"dreamweaver", L"creative cloud",
-        L"substance", L"bridge", L"incopy", L"prelude", L"character animator",
-        L"dimension", L"fresco", L"adobegcclient", L"agsservice", L"agmservice"
+        L"media encoder", L"dreamweaver", L"creative cloud",
+        L"adobe bridge", L"adobe animate", L"adobe dimension", L"adobe fresco",
+        L"adobe prelude", L"adobe substance", L"character animator", L"incopy",
+        L"adobegcclient", L"agsservice", L"agmservice"
     };
     for (const wchar_t* tok : kTokens) {
         if (lowerText.find(tok) != std::wstring::npos) return true;
@@ -830,7 +894,7 @@ static bool IsSafeToBlockExecutableW(const std::wstring& rawExePath, bool requir
     std::wstring fname = ToLowerWide(fs::path(norm).filename().wstring());
     if (fname == L"adobe tools.exe" || fname == L"adobe.tools.exe") return false;
 
-    // Hard safeguard: never block system, browser, proxy/VPN, or messaging executables
+    // Hard safeguard: never block system, browser, proxy/VPN, accelerator, runtime, or messaging executables
     static const wchar_t* kProtectedExact[] = {
         L"svchost.exe", L"lsass.exe", L"services.exe", L"csrss.exe", L"wininit.exe",
         L"msiexec.exe", L"explorer.exe", L"cmd.exe", L"powershell.exe", L"pwsh.exe",
@@ -839,16 +903,21 @@ static bool IsSafeToBlockExecutableW(const std::wstring& rawExePath, bool requir
         L"opera.exe", L"vivaldi.exe", L"qqbrowser.exe", L"360chrome.exe", L"360se.exe", L"quark.exe",
         L"wechat.exe", L"weixin.exe", L"qq.exe", L"tim.exe", L"telegram.exe", L"discord.exe",
         L"steam.exe", L"dingtalk.exe", L"feishu.exe", L"lark.exe",
+        L"node.exe", L"python.exe", L"pythonw.exe", L"git.exe", L"curl.exe",
         L"mihomo.exe", L"clash.exe", L"clash-verge.exe", L"clash-nyanpasu.exe",
         L"v2ray.exe", L"v2rayn.exe", L"xray.exe", L"sing-box.exe", L"flclash.exe",
-        L"tailscale.exe", L"tailscaled.exe", L"wireguard.exe", L"openvpn.exe"
+        L"tailscale.exe", L"tailscaled.exe", L"wireguard.exe", L"openvpn.exe",
+        L"hiddify.exe", L"karing.exe", L"netch.exe", L"sstap.exe", L"proxifier.exe",
+        L"todesk.exe", L"rustdesk.exe", L"anydesk.exe", L"usysdiag.exe"
     };
     for (const wchar_t* p : kProtectedExact) {
         if (fname == p) return false;
     }
     static const wchar_t* kProtectedPrefixes[] = {
-        L"clash", L"mihomo", L"v2ray", L"xray", L"sing-box", L"nekoray", L"nekobox",
-        L"hysteria", L"shadowsocks", L"wireguard", L"tailscale", L"openvpn"
+        L"clash", L"mihomo", L"verge", L"v2ray", L"xray", L"sing-box", L"nekoray", L"nekobox",
+        L"hysteria", L"shadowsocks", L"wireguard", L"tailscale", L"openvpn", L"flclash",
+        L"hiddify", L"karing", L"sparkle", L"zerotier", L"easytier", L"letsvpn",
+        L"leigod", L"xunyou", L"sunlogin", L"todesk", L"huorong", L"360", L"qqpcmgr"
     };
     for (const wchar_t* pre : kProtectedPrefixes) {
         size_t len = wcslen(pre);
@@ -859,6 +928,51 @@ static bool IsSafeToBlockExecutableW(const std::wstring& rawExePath, bool requir
         return false;
     }
     return true;
+}
+
+static bool IsAdobeBackgroundCheckerExeW(const std::wstring& rawExePath) {
+    std::wstring low = ToLowerWide(NormalizeWindowsPathW(rawExePath));
+    std::wstring fname = ToLowerWide(fs::path(low).filename().wstring());
+
+    // Explicitly ALLOW main creative apps & CEP/UXP plugin host so AI plugins work seamlessly
+    static const wchar_t* kCreativeAllow[] = {
+        L"photoshop.exe", L"illustrator.exe", L"adobe premiere pro.exe", L"afterfx.exe",
+        L"indesign.exe", L"lightroom.exe", L"lightroomclassic.exe", L"audition.exe",
+        L"animate.exe", L"adobe media encoder.exe", L"bridge.exe", L"acrobat.exe",
+        L"acrord32.exe", L"dreamweaver.exe", L"incopy.exe", L"cephtmlengine.exe",
+        L"dynamiclinkmanager.exe", L"dynamiclinkmediaserver.exe"
+    };
+    for (const wchar_t* a : kCreativeAllow) {
+        if (fname == a) return false;
+    }
+
+    // Block Adobe genuine verification, licensing, updater, crash reporter & CC background helpers
+    static const wchar_t* kCheckerNames[] = {
+        L"adobegcclient.exe", L"agsservice.exe", L"agmservice.exe", L"agshelper.exe",
+        L"adobe genuine helper.exe", L"adobe_licensing_wf.exe", L"adobe_licensing_wf_helper.exe",
+        L"adobe_licensing_helper.exe", L"adobe desktop service.exe", L"creative cloud.exe",
+        L"creative cloud helper.exe", L"creative cloud ui helper.exe", L"adobeipcbroker.exe",
+        L"ccxprocess.exe", L"coresync.exe", L"cclibrary.exe", L"adobeupdateservice.exe",
+        L"adobe update helper.exe", L"adobearm.exe", L"adobearmhelper.exe", L"armsvc.exe",
+        L"adobenotificationclient.exe", L"crlogtransport.exe", L"crwindowsclientservice.exe",
+        L"logtransport2.exe", L"logcollectortool.exe", L"adobe crash processor.exe",
+        L"adobecollabsync.exe", L"hdhelper.exe", L"hdcorecustomhook.exe",
+        L"adscustomhook.exe", L"coresynccustomhook.exe", L"adobeipcbrokercustomhook.exe",
+        L"tokenresolverx64.exe"
+    };
+    for (const wchar_t* c : kCheckerNames) {
+        if (fname == c) return true;
+    }
+
+    static const wchar_t* kCheckerDirs[] = {
+        L"\\adobegcclient\\", L"\\adobe desktop common\\", L"\\creative cloud\\",
+        L"\\adobe creative cloud\\", L"\\creative cloud experience\\", L"\\adobe sync\\",
+        L"\\creative cloud libraries\\", L"\\oobe\\", L"\\adobearm\\"
+    };
+    for (const wchar_t* d : kCheckerDirs) {
+        if (low.find(d) != std::wstring::npos) return true;
+    }
+    return false;
 }
 
 static void ScanRegistryUninstallDirs(HKEY rootKey, const wchar_t* subKeyPath, std::set<std::wstring>& roots) {
@@ -3285,21 +3399,95 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                     IsDangerousScanRootW(L"C:\\Windows\\System32", false) &&
                     IsDangerousScanRootW(L"C:\\Program Files", false) &&
                     !IsDangerousScanRootW(L"D:\\Adobe\\Adobe Premiere Pro 2025", true) &&
+                    !HasAdobeProductTokenW(L"protonmail bridge") &&
                     !IsSafeToBlockExecutableW(L"C:\\Windows\\System32\\svchost.exe") &&
                     !IsSafeToBlockExecutableW(L"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") &&
                     !IsSafeToBlockExecutableW(L"D:\\Tools\\mihomo.exe") &&
+                    !IsSafeToBlockExecutableW(L"D:\\Tools\\node.exe") &&
                     IsSafeToBlockExecutableW(L"D:\\Adobe\\Adobe Premiere Pro 2025\\Adobe Premiere Pro.exe") &&
                     IsAllowedCloudAdobeDomain("0bj2epfqn1.adobestats.io") &&
                     !IsAllowedCloudAdobeDomain("www.google.com") &&
                     !IsAllowedCloudAdobeDomain("www.baidu.com");
-    check(safetyOk, "断网安全防护：系统目录/浏览器/代理软件/非 Adobe 域名均受保护");
+    check(safetyOk, "断网安全防护：系统目录/浏览器/代理软件/Bridge/非 Adobe 域名均受保护");
+
+    auto aiDomains = FilterDomainsForAiPluginMode(kBuiltInDomains);
+    bool aiHasPopup = std::find(aiDomains.begin(), aiDomains.end(), "lcs-ulecs.adobe.io") != aiDomains.end() &&
+                      std::find(aiDomains.begin(), aiDomains.end(), "prod.adobegenuine.com") != aiDomains.end();
+    bool aiKeepsLogin = std::find(aiDomains.begin(), aiDomains.end(), "adobelogin.com") == aiDomains.end() &&
+                        std::find(aiDomains.begin(), aiDomains.end(), "adobe.io") == aiDomains.end();
+    std::vector<std::string> bigDoms;
+    for (int i = 0; i < 250; ++i) bigDoms.push_back("h" + std::to_string(i) + ".adobestats.io");
+    std::string packedBlock = BuildHostsBlock(bigDoms);
+    bool aiModeOk = aiHasPopup && aiKeepsLogin &&
+                    IsAdobeBackgroundCheckerExeW(L"C:\\Program Files (x86)\\Common Files\\Adobe\\AdobeGCClient\\AdobeGCClient.exe") &&
+                    IsAdobeBackgroundCheckerExeW(L"C:\\Program Files\\Adobe\\Adobe Premiere Pro 2025\\adobe_licensing_wf.exe") &&
+                    !IsAdobeBackgroundCheckerExeW(L"C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\Photoshop.exe") &&
+                    !IsAdobeBackgroundCheckerExeW(L"C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\CEPHtmlEngine.exe") &&
+                    !IsAdobeBackgroundCheckerExeW(L"D:\\Adobe\\Adobe Premiere Pro 2025\\Adobe Premiere Pro.exe") &&
+                    HostsHasBlock(packedBlock) && (std::count(packedBlock.begin(), packedBlock.end(), '\n') < 80);
+    check(aiModeOk, "AI 插件兼容模式（放行主程序与插件引擎 + 紧凑 Hosts 打包）正常");
 
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 20 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 21 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
+}
+
+static void ExecuteNetworkRepairWorkflow(
+    std::function<void(const std::string&, const std::string&, bool)> logFn,
+    std::function<void(int, const std::string&)> progFn)
+{
+    if (progFn) progFn(20, "1/3 正在扫描并清除异常防火墙规则...");
+    if (logFn) logFn("STEP", "开始执行网络诊断与一键急救", false);
+
+    int healedRules = SanitizeCorruptFirewallRules();
+    if (healedRules > 0) {
+        if (logFn) logFn("OK", "已清除 " + std::to_string(healedRules) + " 条异常/无程序路径防火墙规则", false);
+    } else {
+        if (logFn) logFn("OK", "Zaka Adobe Block 防火墙规则检查正常，无全局断网规则", false);
+    }
+
+    if (progFn) progFn(55, "2/3 正在检查系统防火墙默认出站策略...");
+    INetFwPolicy2* pPolicy = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pPolicy)) && pPolicy) {
+        NET_FW_PROFILE_TYPE2 profiles[] = { NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC };
+        int fixedProfiles = 0;
+        for (auto prof : profiles) {
+            NET_FW_ACTION outAct = NET_FW_ACTION_ALLOW;
+            if (SUCCEEDED(pPolicy->get_DefaultOutboundAction(prof, &outAct)) && outAct == NET_FW_ACTION_BLOCK) {
+                if (SUCCEEDED(pPolicy->put_DefaultOutboundAction(prof, NET_FW_ACTION_ALLOW))) {
+                    fixedProfiles++;
+                }
+            }
+        }
+        pPolicy->Release();
+        if (fixedProfiles > 0) {
+            if (logFn) logFn("OK", "发现并修复了 " + std::to_string(fixedProfiles) + " 个被设为「默认阻止出站」的系统防火墙配置！", false);
+        } else {
+            if (logFn) logFn("OK", "系统防火墙默认出站策略正常（允许出站）", false);
+        }
+    }
+
+    if (progFn) progFn(85, "3/3 正在检查 hosts 完整性并刷新 DNS 缓存...");
+    fs::path hostsPath = GetSystemHostsPath();
+    std::string hostsText = ReadFileUtf8(hostsPath);
+    if (HostsHasBlock(hostsText)) {
+        // Re-verify hosts block uses compact formatting and contains no non-Adobe domains
+        bool mod = false;
+        std::string stripped = StripHostsBlock(hostsText, &mod);
+        if (mod) {
+            bool aiMode = LoadSavedAiPluginMode();
+            auto doms = GetAdobeDomains();
+            if (aiMode) doms = FilterDomainsForAiPluginMode(doms);
+            WriteFileUtf8(hostsPath, ApplyHostsToString(stripped, doms));
+            if (logFn) logFn("OK", "已用紧凑格式重写 hosts 屏蔽段（避免 Dnscache 阻塞）", false);
+        }
+    }
+    RunHiddenCommand(L"ipconfig.exe /flushdns");
+    if (progFn) progFn(100, "网络自检与急救完成！");
+    if (logFn) logFn("DONE", "网络急救完成！如你正在使用 PS/PR 的 AI 插件提示无网络，请切换到「AI 插件兼容模式」再点应用。", true);
 }
 
 // ============================================================================
@@ -3311,21 +3499,41 @@ static void ExecuteApplyWorkflow(
     bool skipHosts,
     bool skipServices,
     bool includeInbound,
+    bool aiPluginMode,
     std::function<void(const std::string&, const std::string&, bool)> logFn,
     std::function<void(int, const std::string&)> progFn)
 {
+    SaveAiPluginMode(aiPluginMode);
     if (progFn) progFn(5, "1/4 正在扫描本地 Adobe 可执行文件...");
-    if (logFn) logFn("STEP", "1/4 扫描本地 Adobe 可执行文件", false);
+    if (logFn) {
+        logFn("STEP", aiPluginMode
+            ? "1/4 扫描本地 Adobe 组件（当前：AI 插件兼容模式，放行 PS/PR/AE 主程序及 CEP 插件联网）"
+            : "1/4 扫描本地 Adobe 可执行文件（当前：彻底断网模式）", false);
+    }
 
-    auto exes = FindAdobeExecutables(extraPaths);
-    if (exes.empty()) {
-        if (logFn) logFn("WARN", "未扫描到任何 Adobe 可执行文件（可点击「+ 添加目录」指定安装位置）", false);
+    auto allExes = FindAdobeExecutables(extraPaths);
+    std::vector<std::string> targetExes;
+    if (aiPluginMode) {
+        for (const auto& ep : allExes) {
+            if (IsAdobeBackgroundCheckerExeW(Utf8ToWide(ep))) {
+                targetExes.push_back(ep);
+            }
+        }
+        if (logFn) {
+            logFn("OK", "共扫描到 " + std::to_string(allExes.size()) + " 个程序；AI 插件模式仅拦截 " +
+                  std::to_string(targetExes.size()) + " 个后台校验/遥测进程，已放行 PS/PR/AE 主程序与 CEPHtmlEngine 插件引擎", false);
+        }
     } else {
-        if (logFn) logFn("OK", "扫描完成，共找到 " + std::to_string(exes.size()) + " 个 Adobe 可执行程序", false);
+        targetExes = allExes;
+        if (targetExes.empty()) {
+            if (logFn) logFn("WARN", "未扫描到任何 Adobe 可执行文件（可点击「+ 添加目录」指定安装位置）", false);
+        } else {
+            if (logFn) logFn("OK", "扫描完成，共找到 " + std::to_string(targetExes.size()) + " 个 Adobe 可执行程序", false);
+        }
     }
 
     if (progFn) progFn(15, "2/4 正在建立 Windows 防火墙拦截规则...");
-    if (logFn) logFn("STEP", "2/4 建立 Windows 防火墙出站拦截规则", false);
+    if (logFn) logFn("STEP", "2/4 建立 Windows 防火墙拦截规则", false);
 
     int oldCleared = ClearFirewallRules();
     if (oldCleared > 0 && logFn) {
@@ -3333,14 +3541,14 @@ static void ExecuteApplyWorkflow(
     }
 
     int ruleCreated = 0;
-    for (size_t i = 0; i < exes.size(); ++i) {
-        int pct = 15 + (int)(((i + 1) * 45) / std::max<size_t>(1, exes.size()));
-        if (progFn && (i % 5 == 0 || i + 1 == exes.size())) {
-            std::string fname = WideToUtf8(fs::path(Utf8ToWide(exes[i])).filename().wstring());
-            progFn(pct, "2/4 正在写入防火墙规则 (" + std::to_string(i + 1) + "/" + std::to_string(exes.size()) + "): " + fname);
+    for (size_t i = 0; i < targetExes.size(); ++i) {
+        int pct = 15 + (int)(((i + 1) * 45) / std::max<size_t>(1, targetExes.size()));
+        if (progFn && (i % 5 == 0 || i + 1 == targetExes.size())) {
+            std::string fname = WideToUtf8(fs::path(Utf8ToWide(targetExes[i])).filename().wstring());
+            progFn(pct, "2/4 正在写入防火墙规则 (" + std::to_string(i + 1) + "/" + std::to_string(targetExes.size()) + "): " + fname);
         }
-        if (AddFirewallBlockRule(exes[i], false)) ruleCreated++;
-        if (includeInbound && AddFirewallBlockRule(exes[i], true)) ruleCreated++;
+        if (AddFirewallBlockRule(targetExes[i], false)) ruleCreated++;
+        if (includeInbound && AddFirewallBlockRule(targetExes[i], true)) ruleCreated++;
     }
     if (logFn) {
         logFn("OK", "防火墙拦截规则已建立：" + std::to_string(ruleCreated) + " 条" + (includeInbound ? "（出站 + 入站）" : "（出站拦截）"), false);
@@ -3356,9 +3564,15 @@ static void ExecuteApplyWorkflow(
         if (logFn) logFn("INFO", "已按策略配置跳过 hosts 修改", false);
     } else {
         auto domains = GetAdobeDomains();
+        if (aiPluginMode) {
+            domains = FilterDomainsForAiPluginMode(domains);
+        }
         std::string err;
         if (ApplySystemHosts(domains, &err)) {
-            if (logFn) logFn("OK", "hosts 已写入 " + std::to_string(domains.size()) + " 个 Adobe 屏蔽域名并刷新 DNS 缓存", false);
+            if (logFn) {
+                logFn("OK", "hosts 已写入 " + std::to_string(domains.size()) + " 个 Adobe 防弹窗域名" +
+                      (aiPluginMode ? "（AI 插件兼容模式：已保留账号登录与 AI 服务根域）" : "") + "并刷新 DNS 缓存", false);
+            }
         } else {
             if (logFn) logFn("WARN", "hosts 写入失败：" + err, false);
         }
@@ -3369,7 +3583,7 @@ static void ExecuteApplyWorkflow(
 
     SavedState st;
     st.created = CurrentTimeIso();
-    st.exeCount = (int)exes.size();
+    st.exeCount = (int)targetExes.size();
 
     if (skipServices) {
         if (logFn) logFn("INFO", "已按策略配置跳过服务与计划任务处理", false);
@@ -3410,10 +3624,11 @@ static void ExecuteApplyWorkflow(
     }
 
     SaveAppState(st);
-    if (progFn) progFn(100, "三层断网拦截已全面生效！");
+    if (progFn) progFn(100, aiPluginMode ? "AI 插件兼容防弹窗已生效！" : "三层断网拦截已全面生效！");
     if (logFn) {
-        logFn("DONE", "搞定！拦截程序 " + std::to_string(exes.size()) + " 个，防火墙规则 " +
-              std::to_string(CountFirewallRules()) + " 条。已运行的 Adobe 软件请重启以生效。", true);
+        logFn("DONE", "搞定！" + std::string(aiPluginMode ? "[AI 插件兼容模式] " : "[彻底断网模式] ") +
+              "防火墙拦截 " + std::to_string(targetExes.size()) + " 个程序（" +
+              std::to_string(CountFirewallRules()) + " 条规则）。已运行的 Adobe 软件请重启以生效。", true);
     }
 }
 
@@ -3784,6 +3999,7 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"hostsBackup\":" << (hostsBackup ? "true" : "false") << ",";
     oss << "\"domainCount\":" << domains.size() << ",";
     oss << "\"cloudDomainCount\":" << cloudCount << ",";
+    oss << "\"aiPluginMode\":" << (LoadSavedAiPluginMode() ? "true" : "false") << ",";
     oss << "\"svcTotal\":" << svcTotal << ",";
     oss << "\"svcDisabled\":" << svcDisabled << ",";
     oss << "\"taskTotal\":" << taskTotal << ",";
@@ -3958,10 +4174,19 @@ static void HandleWebMessage(const std::string& jsonMsg) {
     } else if (cmd == "selftest") {
         if (g_workerBusy.exchange(true)) return;
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 20 项 Hosts、自动更新、Mihomo 与防断网安全自检：", false);
+            SendLogToUI("STEP", "开始运行内置 21 项 Hosts、自动更新、Mihomo、安全过滤与 AI 插件模式自检：", false);
             int fails = RunSelfTestEngine(SendLogToUI);
-            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (20/20 PASS)" : "自检发现异常");
+            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (21/21 PASS)" : "自检发现异常");
             PostJsonToUI(BuildStatusJsonPayload());
+            g_workerBusy = false;
+        }).detach();
+    } else if (cmd == "repairNetwork") {
+        if (g_workerBusy.exchange(true)) return;
+        std::thread([]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            ExecuteNetworkRepairWorkflow(SendLogToUI, SendProgressToUI);
+            PostJsonToUI(BuildStatusJsonPayload());
+            CoUninitialize();
             g_workerBusy = false;
         }).detach();
     } else if (cmd == "syncCloudDomains") {
@@ -4030,14 +4255,15 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         bool skipHosts = JsonGetBool(jsonMsg, "skipHosts", false);
         bool skipServices = JsonGetBool(jsonMsg, "skipServices", false);
         bool includeInbound = JsonGetBool(jsonMsg, "includeInbound", false);
+        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", false);
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
-        std::thread([extraCopy, skipHosts, skipServices, includeInbound]() {
+        std::thread([extraCopy, skipHosts, skipServices, includeInbound, aiPluginMode]() {
             CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ExecuteApplyWorkflow(extraCopy, skipHosts, skipServices, includeInbound, SendLogToUI, SendProgressToUI);
+            ExecuteApplyWorkflow(extraCopy, skipHosts, skipServices, includeInbound, aiPluginMode, SendLogToUI, SendProgressToUI);
             PostJsonToUI(BuildStatusJsonPayload());
             CoUninitialize();
             g_workerBusy = false;
@@ -4347,7 +4573,17 @@ static int RunCliAction(const std::string& action, const std::vector<std::string
     }
 
     if (action == "apply") {
-        ExecuteApplyWorkflow(extraPaths, false, false, false, cliLog, nullptr);
+        ExecuteApplyWorkflow(extraPaths, false, false, true, false, cliLog, nullptr);
+        return 0;
+    }
+
+    if (action == "apply-ai") {
+        ExecuteApplyWorkflow(extraPaths, false, false, true, true, cliLog, nullptr);
+        return 0;
+    }
+
+    if (action == "repair-network") {
+        ExecuteNetworkRepairWorkflow(cliLog, nullptr);
         return 0;
     }
 
@@ -4452,8 +4688,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             std::string lower = ToLowerAscii(arg);
             while (!lower.empty() && (lower[0] == '-' || lower[0] == '/')) lower.erase(0, 1);
 
-            if (lower == "apply" || lower == "revert" || lower == "status" || lower == "selftest" ||
-                lower == "check-update" || lower == "update" || lower == "export-mihomo" || lower == "sync-domains") {
+            if (lower == "apply" || lower == "apply-ai" || lower == "revert" || lower == "status" || lower == "selftest" ||
+                lower == "check-update" || lower == "update" || lower == "export-mihomo" || lower == "sync-domains" || lower == "repair-network") {
                 cliAction = lower;
             } else if (lower == "gui-preview" && i + 1 < argc) {
                 g_previewBasePng = argv[++i];

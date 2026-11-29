@@ -48,6 +48,17 @@
 
 不想动 hosts 或服务的话，在首页对应卡片右上角把开关关掉即可。
 
+## 两种拦截模式（支持 AI 插件）
+
+首页顶部可以直接切换两种模式：
+
+1. **彻底断网模式**（不用 AI 插件、纯离线使用）
+   - 防火墙拦截全部扫描到的 Adobe 主程序与后台组件，hosts 写入完整 120 条（+ 可选云端 7500+ 库）域名，并停用后台校验服务与 `AdobeGCClient`。
+2. **AI 插件兼容模式**（使用 PS / PR / AE 的 AI 插件请选这个）
+   - **放行主程序与插件引擎**：防火墙只拦截 `AdobeGCClient`、`adobe_licensing_wf`、`AGSService`、`CCXProcess`、`CoreSync` 等后台正版校验/遥测程序，**不拦截** `Photoshop.exe`、`Adobe Premiere Pro.exe`、`AfterFX.exe`、`CEPHtmlEngine.exe` 等主程序与 CEP/UXP 插件宿主进程，第三方 AI 插件（StartAI、ComfyUI、Stable Diffusion、Retouch4me、像素蛋糕、绘世、Topaz、Liblib 等）和本地 `127.0.0.1` 接口均可正常联网。
+   - **Hosts 精准防弹窗**：保留 `adobelogin.com` 与 `adobe.io` 根域（兼容正版登录 / 神经滤镜 / 官方 AI 服务），同时精准拦截 `adobegenuine.com`、`lcs-cops.adobe.io`、`lcs-ulecs.adobe.io`、48 个动态 `*.adobe.io` 弹窗节点及云端 7500+ `*.adobestats.io` 节点。
+   - **强烈建议**：切换到「AI 插件兼容」后，先去「域名」页点一次 **同步云端防弹窗库**，再回首页点 **开启 AI 插件兼容防弹窗** 并重启 PS/PR。
+
 ## 代理防侧漏（Mihomo / Clash）
 
 平时开了代理工具的 **TUN 模式**、**Fake-IP** 或 **系统代理** 时，部分流量会直接从代理内核走，可能绕过系统 `hosts` 和本机进程防火墙造成侧漏。
@@ -84,9 +95,11 @@ rules:
 `Adobe Tools.exe` 带参数运行会走命令行模式，不弹窗口：
 
 ```powershell
-# 应用 / 查看状态 / 还原
+# 应用（彻底断网 / AI 插件兼容）/ 查看状态 / 网络急救 / 还原
 & '.\Adobe Tools.exe' apply
+& '.\Adobe Tools.exe' apply-ai
 & '.\Adobe Tools.exe' status
+& '.\Adobe Tools.exe' repair-network
 & '.\Adobe Tools.exe' revert
 
 # 带上自定义目录启动界面
@@ -102,7 +115,7 @@ rules:
 # 导出 Mihomo 防侧漏规则集（含本机扫描到的 Adobe 进程名）
 & '.\Adobe Tools.exe' export-mihomo
 
-# 跑内置的 20 项逻辑与防误伤自检（hosts 幂等性 + 自动更新 + Mihomo + 防断网安全）
+# 跑内置的 21 项逻辑与防误伤自检（hosts 幂等性 + 自动更新 + Mihomo + 防断网 + AI 插件模式）
 & '.\Adobe Tools.exe' selftest
 ```
 

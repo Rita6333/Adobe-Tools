@@ -30,7 +30,7 @@
 
 namespace fs = std::filesystem;
 
-static const char* kAppVersion             = "2.2.2";
+static const char* kAppVersion             = "2.3.0";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
 static const char* kCloudBlocklistPrimary  = "https://a.dove.isdumb.one/list.txt";
@@ -347,6 +347,66 @@ static fs::path GetCloudDomainsPath() {
     return GetUserSupportDir() / "cloud-domains.txt";
 }
 
+static fs::path GetModeFilePath() {
+    return GetUserSupportDir() / "mode.txt";
+}
+
+static bool LoadSavedAiPluginMode() {
+    return ToLowerAscii(Trim(ReadFileUtf8(GetModeFilePath()))) == "ai-plugin";
+}
+
+static void SaveAiPluginMode(bool aiMode) {
+    WriteFileUtf8(GetModeFilePath(), aiMode ? "ai-plugin\n" : "strict\n");
+}
+
+static bool IsAiPluginPreservedDomain(const std::string& rawDomain) {
+    std::string d = ToLowerAscii(Trim(rawDomain));
+    static const char* kPreserved[] = {
+        "adobe.io",
+        "adobelogin.com",
+        "ims-na1.adobelogin.com",
+        "ims-prod06.adobelogin.com",
+        "ims-prod07.adobelogin.com",
+        "adobeid-na1.services.adobe.com",
+        "auth.services.adobe.com",
+        "federatedid-na1.services.adobe.com",
+        "na1r.services.adobe.com",
+        "creativesdk.adobe.com",
+        "cc-collab-api.adobe.io",
+        "continuity.adobe.io",
+        "cc-cdn.adobe.com",
+        "ccd.storage.adobe.io"
+    };
+    for (const char* p : kPreserved) {
+        if (d == p) return true;
+    }
+    return false;
+}
+
+static std::vector<std::string> FilterDomainsForAiPluginMode(const std::vector<std::string>& domains) {
+    std::vector<std::string> out;
+    out.reserve(domains.size());
+    for (const auto& d : domains) {
+        if (!IsAiPluginPreservedDomain(d)) out.push_back(d);
+    }
+    return out;
+}
+
+static bool IsMacBackgroundHelperApp(const std::string& appPath) {
+    std::string low = ToLowerAscii(appPath);
+    if (low.find("/library/application support/adobe/") != std::string::npos) return true;
+    std::string fn = ToLowerAscii(fs::path(appPath).filename().string());
+    static const char* kHelpers[] = {
+        "adobegcclient", "agsservice", "agmservice", "adobe desktop service",
+        "creative cloud", "coresync", "ccxprocess", "adobeipcbroker",
+        "crash reporter", "logtransport", "notification"
+    };
+    for (const char* h : kHelpers) {
+        if (fn.find(h) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static bool IsAllowedCloudAdobeDomain(const std::string& rawDomain) {
     std::string d = ToLowerAscii(Trim(rawDomain));
     if (d.size() < 6 || d.size() > 128) return false;
@@ -484,13 +544,33 @@ static std::string StripHostsBlock(const std::string& content, bool* outModified
 }
 
 static std::string BuildHostsBlock(const std::vector<std::string>& domains) {
+    std::vector<std::string> clean;
+    clean.reserve(domains.size());
+    for (const auto& d : domains) {
+        std::string t = ToLowerAscii(Trim(d));
+        if (!t.empty()) clean.push_back(t);
+    }
+
     std::ostringstream oss;
     oss << kHostsBeginPrimary << "\n";
     oss << "# Added by Adobe Tools (by RITA). Delete this block to undo.\n";
-    for (const auto& d : domains) {
-        if (d.empty()) continue;
-        oss << "0.0.0.0 " << d << "\n";
-        oss << ":: " << d << "\n";
+    if (clean.size() <= 200) {
+        for (const auto& d : clean) {
+            oss << "0.0.0.0 " << d << "\n";
+            oss << ":: " << d << "\n";
+        }
+    } else {
+        // Compact 9-hosts-per-line RFC packing so macOS mDNSResponder parses 7500+ cloud domains instantaneously
+        const size_t kPerLine = 9;
+        for (size_t i = 0; i < clean.size(); i += kPerLine) {
+            size_t end = std::min(clean.size(), i + kPerLine);
+            oss << "0.0.0.0";
+            for (size_t j = i; j < end; ++j) oss << " " << clean[j];
+            oss << "\n";
+            oss << "::";
+            for (size_t j = i; j < end; ++j) oss << " " << clean[j];
+            oss << "\n";
+        }
     }
     oss << kHostsEndPrimary << "\n";
     return oss.str();
@@ -992,9 +1072,23 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                          !IsAllowedCloudAdobeDomain("www.baidu.com");
     check(cloudFilterOk, "云端防弹窗域名白名单过滤准确（绝不拦截非 Adobe 网站）");
 
+    auto aiDoms = FilterDomainsForAiPluginMode(kBuiltInDomains);
+    bool aiHasPopup = std::find(aiDoms.begin(), aiDoms.end(), "lcs-ulecs.adobe.io") != aiDoms.end() &&
+                      std::find(aiDoms.begin(), aiDoms.end(), "prod.adobegenuine.com") != aiDoms.end();
+    bool aiKeepsLogin = std::find(aiDoms.begin(), aiDoms.end(), "adobelogin.com") == aiDoms.end() &&
+                        std::find(aiDoms.begin(), aiDoms.end(), "adobe.io") == aiDoms.end();
+    std::vector<std::string> bigDoms;
+    for (int i = 0; i < 250; ++i) bigDoms.push_back("h" + std::to_string(i) + ".adobestats.io");
+    std::string packedBlock = BuildHostsBlock(bigDoms);
+    bool aiModeOk = aiHasPopup && aiKeepsLogin &&
+                    IsMacBackgroundHelperApp("/Library/Application Support/Adobe/AdobeGCClient/AdobeGCClient.app") &&
+                    !IsMacBackgroundHelperApp("/Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app") &&
+                    HostsHasBlock(packedBlock) && (std::count(packedBlock.begin(), packedBlock.end(), '\n') < 80);
+    check(aiModeOk, "AI 插件兼容模式（放行主程序 + 紧凑 Hosts 打包）正常");
+
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 20 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 21 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -1607,6 +1701,7 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"hostsBackup\":" << (hostsBackup ? "true" : "false") << ",";
     oss << "\"domainCount\":" << domains.size() << ",";
     oss << "\"cloudDomainCount\":" << cloudCount << ",";
+    oss << "\"aiPluginMode\":" << (LoadSavedAiPluginMode() ? "true" : "false") << ",";
     oss << "\"svcTotal\":" << totalLaunch << ",";
     oss << "\"svcDisabled\":" << disabledLaunch << ",";
     oss << "\"taskTotal\":0,\"taskDisabled\":0,";
@@ -1719,20 +1814,58 @@ static void SyncCloudDomainsMacAsync() {
     }).detach();
 }
 
-static void ExecuteMacApply(bool skipHosts, bool skipServices) {
+static void ExecuteMacNetworkRepair() {
     if (g_workerBusy.exchange(true)) return;
+    std::thread([]() {
+        SendProgressToUI(25, "正在执行 macOS 网络急救与 DNS 残留清理...");
+        SendLogToUI("STEP", "开始执行 macOS 网络诊断与一键急救", false);
+
+        std::ostringstream sh;
+        sh << "set +e\n";
+        for (const auto& rd : kMacResolverDomains) {
+            std::string rp = "/etc/resolver/" + rd;
+            sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
+        }
+        sh << "if ! grep -q '127.0.0.1.*localhost' /etc/hosts 2>/dev/null; then printf '127.0.0.1 localhost\\n::1 localhost\\n' >> /etc/hosts; fi\n";
+        sh << "chmod 644 /etc/hosts\n";
+        sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp '/Applications/Adobe Tools.app' >/dev/null 2>&1 || true\n";
+        sh << "dscacheutil -flushcache 2>/dev/null || true\n";
+        sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
+
+        std::string err;
+        bool ok = RunPrivilegedShellScript(sh.str(), &err);
+        if (ok) {
+            SendProgressToUI(100, "macOS 网络急救完成！");
+            SendLogToUI("DONE", "已清理旧版 /etc/resolver 残留、检查 /etc/hosts 完整性并刷新系统 DNS。如使用 PS/PR AI 插件提示无网络，请切换到「AI 插件兼容模式」再点应用。", true);
+        } else {
+            SendProgressToUI(0, "急救取消");
+            SendLogToUI("WARN", "网络急救取消或失败：" + err, false);
+        }
+        PostJsonToUI(BuildStatusJsonPayload());
+        g_workerBusy = false;
+    }).detach();
+}
+
+static void ExecuteMacApply(bool skipHosts, bool skipServices, bool aiPluginMode) {
+    if (g_workerBusy.exchange(true)) return;
+    SaveAiPluginMode(aiPluginMode);
     std::vector<std::string> extraCopy;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
         extraCopy = g_extraPaths;
     }
 
-    std::thread([extraCopy, skipHosts, skipServices]() {
+    std::thread([extraCopy, skipHosts, skipServices, aiPluginMode]() {
         SendProgressToUI(15, "正在准备 macOS 安全断网与防弹窗拦截（请在弹窗中输入管理员密码）...");
-        SendLogToUI("STEP", "开始执行 macOS 安全断网拦截（hosts + 防火墙 + AGS 锁定 + 温和开机守护）", false);
+        SendLogToUI("STEP", aiPluginMode
+            ? "开始执行 macOS 防弹窗拦截（AI 插件兼容模式：放行 PS/PR 主程序与 AI 服务根域）"
+            : "开始执行 macOS 彻底断网拦截（hosts + 防火墙 + AGS 锁定 + 温和开机守护）", false);
 
         auto apps = FindAdobeApps(extraCopy);
         auto domains = GetAdobeDomains();
+        if (aiPluginMode) {
+            domains = FilterDomainsForAiPluginMode(domains);
+        }
         std::string userHome = GetHomeDir().string();
         std::string curBundle = GetCurrentAppBundlePath();
         bool needRootInstall = !curBundle.empty() && !IsInstalledInApplications(curBundle) &&
@@ -1777,12 +1910,19 @@ static void ExecuteMacApply(bool skipHosts, bool skipServices) {
             sh << "rm -f /usr/local/var/zaka-adobe-block/hosts.block\n";
         }
 
-        // Add Adobe apps to Application Firewall without forcing global firewall state changes that could disrupt local proxies
+        // In AI Plugin Mode, unblock main creative .app bundles and only block background helpers
+        int blockedCount = 0;
         for (const auto& app : apps) {
-            sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --add " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-            sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --blockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+            if (aiPluginMode && !IsMacBackgroundHelperApp(app)) {
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --remove " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+            } else {
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --add " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --blockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                blockedCount++;
+            }
         }
-        sh << "echo " << apps.size() << " > /usr/local/var/zaka-adobe-block/fw_count.txt\n";
+        sh << "echo " << blockedCount << " > /usr/local/var/zaka-adobe-block/fw_count.txt\n";
         sh << "chmod 644 /usr/local/var/zaka-adobe-block/fw_count.txt\n";
 
         if (!skipServices) {
@@ -2236,9 +2376,11 @@ static void ExecuteMacRevert() {
         }
     } else if (cmd == "selftest") {
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 20 项 Hosts、自动更新、Mihomo 与安全过滤自检：", false);
+            SendLogToUI("STEP", "开始运行内置 21 项 Hosts、自动更新、Mihomo、安全过滤与 AI 插件模式自检：", false);
             RunSelfTestEngine(SendLogToUI);
         }).detach();
+    } else if (cmd == "repairNetwork") {
+        ExecuteMacNetworkRepair();
     } else if (cmd == "syncCloudDomains") {
         SyncCloudDomainsMacAsync();
     } else if (cmd == "exportMihomoRules") {
@@ -2288,7 +2430,9 @@ static void ExecuteMacRevert() {
         std::string st = (!rel.version.empty() && CompareSemVer(kAppVersion, rel.version) < 0) ? "available" : "idle";
         PostUpdateStateMac(st, true, rel, 0, 0, 0, 0, "", cfg);
     } else if (cmd == "apply") {
-        ExecuteMacApply(JsonGetBool(jsonMsg, "skipHosts", false), JsonGetBool(jsonMsg, "skipServices", false));
+        ExecuteMacApply(JsonGetBool(jsonMsg, "skipHosts", false),
+                        JsonGetBool(jsonMsg, "skipServices", false),
+                        JsonGetBool(jsonMsg, "aiPluginMode", false));
     } else if (cmd == "revert") {
         ExecuteMacRevert();
     }
