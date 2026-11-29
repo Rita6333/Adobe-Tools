@@ -20,6 +20,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -30,7 +31,8 @@
 
 namespace fs = std::filesystem;
 
-static const char* kAppVersion             = "2.3.0";
+static const char* kAppVersion             = "2.3.1";
+static const char* kGitHubRepo             = "Rita6333/Adobe-Tools";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
 static const char* kCloudBlocklistPrimary  = "https://a.dove.isdumb.one/list.txt";
@@ -599,11 +601,19 @@ static std::vector<std::string> GetAdobeDomains() {
         while (std::getline(iss, line)) {
             std::string t = Trim(line);
             if (t.empty() || t[0] == '#') continue;
+            size_t hashPos = t.find('#');
+            if (hashPos != std::string::npos) t = Trim(t.substr(0, hashPos));
+            if (t.empty()) continue;
             std::istringstream ls(t);
             std::string tok, lastTok;
             while (ls >> tok) lastTok = tok;
             lastTok = ToLowerAscii(Trim(lastTok));
-            if (!lastTok.empty() && lastTok[0] != '#') setDom.insert(lastTok);
+            if (lastTok.empty() || lastTok[0] == '#' ||
+                lastTok == "localhost" || lastTok == "localhost.localdomain" ||
+                lastTok == "127.0.0.1" || lastTok == "::1" || lastTok == "0.0.0.0") {
+                continue;
+            }
+            setDom.insert(lastTok);
         }
     }
     return std::vector<std::string>(setDom.begin(), setDom.end());
@@ -759,11 +769,113 @@ static bool ComputeFileSha256Hex(const fs::path& filePath, std::string& outHex) 
     return true;
 }
 
+struct GitHubProxyNode {
+    std::string id;
+    std::string label;
+    std::string baseUrl;
+};
+
+struct ProxySpeedResult {
+    std::string id;
+    std::string label;
+    bool ok = false;
+    int elapsedMs = 0;
+    int status = 0;
+    std::string error;
+};
+
+static const char* kProxyProbeTargetUrl =
+    "https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-domain.yaml";
+
+static const std::vector<GitHubProxyNode> kGitHubProxies = {
+    {"tvv.tw",                "tvv.tw",                "https://tvv.tw"},
+    {"ghproxy.imciel.com",    "ghproxy.imciel.com",    "https://ghproxy.imciel.com"},
+    {"fastgit.cc",            "fastgit.cc",            "https://fastgit.cc"},
+    {"cdn.akaere.online",     "cdn.akaere.online",     "https://cdn.akaere.online"},
+    {"gh-proxy.com",          "gh-proxy.com",          "https://gh-proxy.com"},
+    {"ghfile.geekertao.top",  "ghfile.geekertao.top",  "https://ghfile.geekertao.top"},
+    {"gh.monlor.com",         "gh.monlor.com",         "https://gh.monlor.com"},
+    {"ghfast.top",            "ghfast.top",            "https://ghfast.top"},
+    {"gh.noki.icu",           "gh.noki.icu",           "https://gh.noki.icu"},
+    {"ghp.keleyaa.com",       "ghp.keleyaa.com",       "https://ghp.keleyaa.com"},
+    {"gh.dpik.top",           "gh.dpik.top",           "https://gh.dpik.top"},
+    {"ghproxy.monkeyray.net", "ghproxy.monkeyray.net", "https://ghproxy.monkeyray.net"},
+    {"github.chenc.dev",      "github.chenc.dev",      "https://github.chenc.dev"},
+    {"ghproxy.cc",            "ghproxy.cc",            "https://ghproxy.cc"},
+    {"gh.llkk.cc",            "gh.llkk.cc",            "https://gh.llkk.cc"},
+    {"direct",                "GitHub 直连",            ""}
+};
+
 struct UpdateConfig {
     bool autoCheck = true;
     std::string ignoredVersion;
     std::string lastChecked;
+    std::string proxyMode = "auto"; // auto | manual | custom | direct
+    std::string proxyId;
+    std::string customProxyUrl;
+    std::string lastFastProxyId;
 };
+
+static std::string ExtractHostLowerFromUrl(const std::string& url) {
+    size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return "";
+    size_t start = schemeEnd + 3;
+    size_t slash = url.find('/', start);
+    std::string auth = (slash == std::string::npos) ? url.substr(start) : url.substr(start, slash - start);
+    size_t colon = auth.find(':');
+    if (colon != std::string::npos) auth = auth.substr(0, colon);
+    return ToLowerAscii(Trim(auth));
+}
+
+static std::string NormalizeProxyBaseUrl(const std::string& raw) {
+    std::string s = Trim(raw);
+    if (s.empty()) return "";
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c == '\"' || c == '\'' || c == '<' || c == '>' || c == '@') return "";
+    }
+    std::string low = ToLowerAscii(s);
+    if (low.find("://") == std::string::npos) {
+        s = "https://" + s;
+        low = "https://" + low;
+    }
+    bool isHttps = (low.rfind("https://", 0) == 0);
+    bool isHttp  = (low.rfind("http://", 0) == 0);
+    if (!isHttps && !isHttp) return "";
+    std::string host = ExtractHostLowerFromUrl(s);
+    if (host.empty() || (host.find('.') == std::string::npos && host != "localhost")) return "";
+    bool isLoopback = (host == "127.0.0.1" || host == "localhost");
+    if (!isHttps && !isLoopback) return "";
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+static bool IsDirectGitHubHost(const std::string& hostLower) {
+    return hostLower == "api.github.com" || hostLower == "github.com" ||
+           hostLower == "raw.githubusercontent.com" ||
+           EndsWithNoCase(hostLower, ".github.com") ||
+           EndsWithNoCase(hostLower, ".githubusercontent.com");
+}
+
+static std::string ApplyGitHubProxyUrl(const std::string& originalUrl, const std::string& proxyBase) {
+    std::string normBase = NormalizeProxyBaseUrl(proxyBase);
+    if (normBase.empty()) return originalUrl;
+    if (originalUrl.rfind("https://github.com/", 0) == 0 ||
+        originalUrl.rfind("https://raw.githubusercontent.com/", 0) == 0 ||
+        originalUrl.rfind("https://api.github.com/", 0) == 0 ||
+        originalUrl.rfind("https://objects.githubusercontent.com/", 0) == 0 ||
+        originalUrl.rfind("https://release-assets.githubusercontent.com/", 0) == 0) {
+        return normBase + "/" + originalUrl;
+    }
+    return originalUrl;
+}
+
+static GitHubProxyNode FindGitHubProxyById(const std::string& id) {
+    std::string low = ToLowerAscii(Trim(id));
+    for (const auto& p : kGitHubProxies) {
+        if (ToLowerAscii(p.id) == low) return p;
+    }
+    return kGitHubProxies.back();
+}
 
 static fs::path GetUpdateConfigPath() {
     return GetUserSupportDir() / "update-config.json";
@@ -777,6 +889,11 @@ static UpdateConfig LoadUpdateConfig() {
     cfg.autoCheck = JsonGetBool(raw, "autoCheck", true);
     cfg.ignoredVersion = JsonGetString(raw, "ignoredVersion");
     cfg.lastChecked = JsonGetString(raw, "lastChecked");
+    std::string pm = ToLowerAscii(Trim(JsonGetString(raw, "proxyMode")));
+    if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
+    cfg.proxyId = JsonGetString(raw, "proxyId");
+    cfg.customProxyUrl = NormalizeProxyBaseUrl(JsonGetString(raw, "customProxyUrl"));
+    cfg.lastFastProxyId = JsonGetString(raw, "lastFastProxyId");
     return cfg;
 }
 
@@ -785,9 +902,80 @@ static void SaveUpdateConfig(const UpdateConfig& cfg) {
     oss << "{\n"
         << "  \"autoCheck\": " << (cfg.autoCheck ? "true" : "false") << ",\n"
         << "  \"ignoredVersion\": \"" << JsonEscape(cfg.ignoredVersion) << "\",\n"
-        << "  \"lastChecked\": \"" << JsonEscape(cfg.lastChecked) << "\"\n"
+        << "  \"lastChecked\": \"" << JsonEscape(cfg.lastChecked) << "\",\n"
+        << "  \"proxyMode\": \"" << JsonEscape(cfg.proxyMode.empty() ? "auto" : cfg.proxyMode) << "\",\n"
+        << "  \"proxyId\": \"" << JsonEscape(cfg.proxyId) << "\",\n"
+        << "  \"customProxyUrl\": \"" << JsonEscape(cfg.customProxyUrl) << "\",\n"
+        << "  \"lastFastProxyId\": \"" << JsonEscape(cfg.lastFastProxyId) << "\"\n"
         << "}\n";
     WriteFileUtf8(GetUpdateConfigPath(), oss.str());
+}
+
+static bool IsAllowedMacUpdateUrl(const std::string& url) {
+    bool isHttps = (url.rfind("https://", 0) == 0);
+    std::string host = ExtractHostLowerFromUrl(url);
+    if (host.empty()) return false;
+    if (isHttps && IsDirectGitHubHost(host)) return true;
+
+    size_t innerPos = url.find("/https://");
+    if (innerPos == std::string::npos) return false;
+    std::string innerUrl = url.substr(innerPos + 1);
+    std::string innerHost = ExtractHostLowerFromUrl(innerUrl);
+    if (!IsDirectGitHubHost(innerHost)) return false;
+
+    for (const auto& p : kGitHubProxies) {
+        if (p.baseUrl.empty()) continue;
+        if (isHttps && ExtractHostLowerFromUrl(p.baseUrl) == host) return true;
+    }
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (!cfg.customProxyUrl.empty()) {
+        bool customHttps = (cfg.customProxyUrl.rfind("https://", 0) == 0);
+        if (isHttps == customHttps && ExtractHostLowerFromUrl(cfg.customProxyUrl) == host) return true;
+    }
+    return false;
+}
+
+static std::string SerializeProxiesCatalogJson() {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < kGitHubProxies.size(); ++i) {
+        const auto& p = kGitHubProxies[i];
+        oss << "{\"id\":\"" << JsonEscape(p.id)
+            << "\",\"label\":\"" << JsonEscape(p.label)
+            << "\",\"baseUrl\":\"" << JsonEscape(p.baseUrl) << "\"}"
+            << (i + 1 < kGitHubProxies.size() ? "," : "");
+    }
+    oss << "]";
+    return oss.str();
+}
+
+static GitHubProxyNode GetPrimaryDisplayProxy(const UpdateConfig& cfg) {
+    if (cfg.proxyMode == "direct") return FindGitHubProxyById("direct");
+    if (cfg.proxyMode == "custom" && !cfg.customProxyUrl.empty()) {
+        std::string h = ExtractHostLowerFromUrl(cfg.customProxyUrl);
+        return {"custom", h.empty() ? cfg.customProxyUrl : h, cfg.customProxyUrl};
+    }
+    if (cfg.proxyMode == "manual" && !cfg.proxyId.empty()) return FindGitHubProxyById(cfg.proxyId);
+    if (!cfg.lastFastProxyId.empty()) return FindGitHubProxyById(cfg.lastFastProxyId);
+    return kGitHubProxies[0];
+}
+
+static bool IsDangerousMacScanRoot(const std::string& rawPath) {
+    std::string p = Trim(rawPath);
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    std::string low = ToLowerAscii(p);
+    static const char* kForbidden[] = {
+        "/", "/system", "/usr", "/bin", "/sbin", "/etc", "/var",
+        "/private", "/library", "/volumes", "/cores", "/dev", "/opt",
+        "/applications", "/users"
+    };
+    for (const char* f : kForbidden) {
+        if (low == f) return true;
+    }
+    std::string homeLow = ToLowerAscii(GetHomeDir().string());
+    while (homeLow.size() > 1 && homeLow.back() == '/') homeLow.pop_back();
+    if (!homeLow.empty() && low == homeLow) return true;
+    return false;
 }
 
 struct MacReleaseInfo {
@@ -891,15 +1079,44 @@ static const std::vector<std::string> kMihomoDefaultProcessesMac = {
     "AdobeCRDaemon"
 };
 
-static std::vector<std::string> MergeMihomoDomains(const std::vector<std::string>& domains) {
+static bool IsAiPluginAllowedMihomoProcWin(const std::string& fname) {
+    std::string low = ToLowerAscii(Trim(fname));
+    static const char* kAllowed[] = {
+        "photoshop.exe", "illustrator.exe", "afterfx.exe", "adobe premiere pro.exe",
+        "acrobat.exe", "indesign.exe", "lightroom.exe", "lightroomclassic.exe",
+        "audition.exe", "adobe media encoder.exe", "animate.exe", "bridge.exe",
+        "cephtmlengine.exe", "dynamiclinkmanager.exe", "dynamiclinkmediaserver.exe"
+    };
+    for (const char* p : kAllowed) {
+        if (low == p) return true;
+    }
+    return false;
+}
+
+static std::vector<std::string> GetActiveMihomoDomainSuffixes(bool aiPluginMode) {
+    std::vector<std::string> out;
+    for (const auto& s : kMihomoDomainSuffixes) {
+        if (aiPluginMode && (s == "adobe.io" || s == "adobelogin.com")) continue;
+        out.push_back(s);
+    }
+    return out;
+}
+
+static std::vector<std::string> MergeMihomoDomains(const std::vector<std::string>& domains, bool aiPluginMode = false) {
     std::set<std::string> uniq;
     for (const auto& d : domains) {
         std::string t = ToLowerAscii(Trim(d));
         if (!t.empty()) uniq.insert(t);
     }
     for (const auto& d : kMihomoExtraDomains) uniq.insert(ToLowerAscii(Trim(d)));
-    for (const auto& s : kMihomoDomainSuffixes) uniq.insert(ToLowerAscii(Trim(s)));
-    return std::vector<std::string>(uniq.begin(), uniq.end());
+    for (const auto& s : GetActiveMihomoDomainSuffixes(aiPluginMode)) uniq.insert(ToLowerAscii(Trim(s)));
+    std::vector<std::string> out;
+    out.reserve(uniq.size());
+    for (const auto& d : uniq) {
+        if (aiPluginMode && IsAiPluginPreservedDomain(d)) continue;
+        out.push_back(d);
+    }
+    return out;
 }
 
 static bool IsSafeMihomoProcessNameMac(const std::string& name) {
@@ -917,7 +1134,7 @@ static bool IsSafeMihomoProcessNameMac(const std::string& name) {
     return false;
 }
 
-static std::vector<std::string> MergeMihomoProcessNamesMac(const std::vector<std::string>& scannedProcs) {
+static std::vector<std::string> MergeMihomoProcessNamesMac(const std::vector<std::string>& scannedProcs, bool aiPluginMode = false) {
     std::vector<std::string> out;
     std::set<std::string> seenLower;
     auto pushUnique = [&](const std::string& name) {
@@ -927,41 +1144,49 @@ static std::vector<std::string> MergeMihomoProcessNamesMac(const std::vector<std
         if (seenLower.insert(low).second) out.push_back(t);
     };
     for (const auto& p : kMihomoDefaultProcessesMac) pushUnique(p);
-    for (const auto& sp : scannedProcs) {
-        std::string fn = fs::path(sp).filename().string();
-        if (EndsWithNoCase(fn, ".app")) fn = fs::path(sp).stem().string();
-        if (IsSafeMihomoProcessNameMac(fn)) pushUnique(fn);
+    if (!aiPluginMode) {
+        for (const auto& sp : scannedProcs) {
+            std::string fn = fs::path(sp).filename().string();
+            if (EndsWithNoCase(fn, ".app")) fn = fs::path(sp).stem().string();
+            if (IsSafeMihomoProcessNameMac(fn)) pushUnique(fn);
+        }
     }
     return out;
 }
 
-static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& domains, const std::vector<std::string>& extraProcs) {
-    auto mergedDomains = MergeMihomoDomains(domains);
-    auto macProcs = MergeMihomoProcessNamesMac(extraProcs);
+static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& domains, const std::vector<std::string>& extraProcs, bool aiPluginMode = false) {
+    auto activeSuffixes = GetActiveMihomoDomainSuffixes(aiPluginMode);
+    auto mergedDomains = MergeMihomoDomains(domains, aiPluginMode);
+    auto macProcs = MergeMihomoProcessNamesMac(extraProcs, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式：已放行主程序与登录根域）" : "（彻底断网模式）";
 
     std::ostringstream oss;
-    oss << "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 (behavior: classical)\n"
+    oss << "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 " << modeNote << " (behavior: classical)\n"
         << "# 仓库地址: https://github.com/Rita6333/Adobe-Tools\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.yaml\n"
         << "# 建议动作: REJECT 或 REJECT-DROP（配合 dns.use-system-hosts: true 防止 TUN / Fake-IP / 系统代理侧漏）\n\n"
         << "payload:\n"
         << "  # ==================== 通配符域名后缀 ====================\n";
-    for (const auto& s : kMihomoDomainSuffixes) oss << "  - 'DOMAIN-SUFFIX," << s << "'\n";
+    for (const auto& s : activeSuffixes) oss << "  - 'DOMAIN-SUFFIX," << s << "'\n";
     oss << "\n  # ==================== 高危关键词匹配 ====================\n";
     for (const auto& kw : kMihomoDomainKeywords) oss << "  - 'DOMAIN-KEYWORD," << kw << "'\n";
     oss << "\n  # ==================== 激活、正版校验与遥测域名 ====================\n";
     for (const auto& d : mergedDomains) oss << "  - 'DOMAIN," << d << "'\n";
     oss << "\n  # ==================== 进程级防侧漏 (Windows) ====================\n";
-    for (const auto& p : kMihomoDefaultProcessesWin) oss << "  - 'PROCESS-NAME," << p << "'\n";
+    for (const auto& p : kMihomoDefaultProcessesWin) {
+        if (aiPluginMode && IsAiPluginAllowedMihomoProcWin(p)) continue;
+        oss << "  - 'PROCESS-NAME," << p << "'\n";
+    }
     oss << "\n  # ==================== 进程级防侧漏 (macOS) ====================\n";
     for (const auto& p : macProcs) oss << "  - 'PROCESS-NAME," << p << "'\n";
     return oss.str();
 }
 
-static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains) {
-    auto mergedDomains = MergeMihomoDomains(domains);
+static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains, bool aiPluginMode = false) {
+    auto mergedDomains = MergeMihomoDomains(domains, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）";
     std::ostringstream oss;
-    oss << "# Adobe Tools - Mihomo / Clash.Meta 域名规则集 (behavior: domain)\n"
+    oss << "# Adobe Tools - Mihomo / Clash.Meta 域名规则集 " << modeNote << " (behavior: domain)\n"
         << "# 可用于 rule-providers (behavior: domain) 或 dns.fake-ip-filter\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-domain.yaml\n\n"
         << "payload:\n";
@@ -969,22 +1194,27 @@ static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains
     return oss.str();
 }
 
-static std::string BuildMihomoClassicalList(const std::vector<std::string>& domains, const std::vector<std::string>& extraProcs) {
-    auto mergedDomains = MergeMihomoDomains(domains);
-    auto macProcs = MergeMihomoProcessNamesMac(extraProcs);
+static std::string BuildMihomoClassicalList(const std::vector<std::string>& domains, const std::vector<std::string>& extraProcs, bool aiPluginMode = false) {
+    auto activeSuffixes = GetActiveMihomoDomainSuffixes(aiPluginMode);
+    auto mergedDomains = MergeMihomoDomains(domains, aiPluginMode);
+    auto macProcs = MergeMihomoProcessNamesMac(extraProcs, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）";
 
     std::ostringstream oss;
-    oss << "# Adobe Tools - 通用防侧漏规则列表 (behavior: classical, format: text)\n"
+    oss << "# Adobe Tools - 通用防侧漏规则列表 " << modeNote << " (behavior: classical, format: text)\n"
         << "# 适用: Mihomo (format: text) / Clash / Surge / Quantumult X\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.list\n\n"
         << "# 通配符域名后缀\n";
-    for (const auto& s : kMihomoDomainSuffixes) oss << "DOMAIN-SUFFIX," << s << "\n";
+    for (const auto& s : activeSuffixes) oss << "DOMAIN-SUFFIX," << s << "\n";
     oss << "\n# 高危关键词匹配\n";
     for (const auto& kw : kMihomoDomainKeywords) oss << "DOMAIN-KEYWORD," << kw << "\n";
     oss << "\n# 激活、正版校验与遥测域名\n";
     for (const auto& d : mergedDomains) oss << "DOMAIN," << d << "\n";
     oss << "\n# 进程级防侧漏 (Windows)\n";
-    for (const auto& p : kMihomoDefaultProcessesWin) oss << "PROCESS-NAME," << p << "\n";
+    for (const auto& p : kMihomoDefaultProcessesWin) {
+        if (aiPluginMode && IsAiPluginAllowedMihomoProcWin(p)) continue;
+        oss << "PROCESS-NAME," << p << "\n";
+    }
     oss << "\n# 进程级防侧漏 (macOS)\n";
     for (const auto& p : macProcs) oss << "PROCESS-NAME," << p << "\n";
     return oss.str();
@@ -1086,9 +1316,35 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                     HostsHasBlock(packedBlock) && (std::count(packedBlock.begin(), packedBlock.end(), '\n') < 80);
     check(aiModeOk, "AI 插件兼容模式（放行主程序 + 紧凑 Hosts 打包）正常");
 
+    // Check 22: macOS dangerous scan root guard
+    bool macRootSafetyOk = IsDangerousMacScanRoot("/") &&
+                           IsDangerousMacScanRoot("/System") &&
+                           IsDangerousMacScanRoot("/Library") &&
+                           IsDangerousMacScanRoot("/Applications") &&
+                           !IsDangerousMacScanRoot("/Applications/Adobe Photoshop 2025") &&
+                           !IsDangerousMacScanRoot("/Volumes/Work/Adobe");
+    check(macRootSafetyOk, "macOS 扫描目录安全校验（拦截系统根目录与误选）正常");
+
+    // Check 23: GitHub acceleration proxy validator + AI-mode Mihomo export
+    std::string aiMihomo = BuildMihomoClassicalYaml({"activate.adobe.com", "adobe.io", "lcs-ulecs.adobe.io"},
+        {"/Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app"}, true);
+    bool proxyAndAiMihomoOk =
+        (NormalizeProxyBaseUrl("gh-proxy.com/") == "https://gh-proxy.com") &&
+        NormalizeProxyBaseUrl("http://evil.example.com").empty() &&
+        NormalizeProxyBaseUrl("javascript:alert(1)").empty() &&
+        (ApplyGitHubProxyUrl("https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg", "https://tvv.tw/") ==
+         "https://tvv.tw/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg") &&
+        IsAllowedMacUpdateUrl("https://tvv.tw/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg") &&
+        !IsAllowedMacUpdateUrl("https://evil.example.com/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg") &&
+        (aiMihomo.find("DOMAIN-SUFFIX,adobe.io") == std::string::npos) &&
+        (aiMihomo.find("PROCESS-NAME,Photoshop.exe") == std::string::npos) &&
+        (aiMihomo.find("PROCESS-NAME,AdobeGCClient") != std::string::npos) &&
+        (aiMihomo.find("DOMAIN,lcs-ulecs.adobe.io") != std::string::npos);
+    check(proxyAndAiMihomoOk, "GitHub 加速代理安全校验与 AI 模式 Mihomo 规则导出正常");
+
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 21 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 23 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -1113,7 +1369,7 @@ static std::vector<std::string> FindAdobeApps(const std::vector<std::string>& ex
         {GetHomeDir() / "Applications", 2}
     };
     for (const auto& ep : extraPaths) {
-        if (!ep.empty()) roots.push_back({fs::path(ep), 3});
+        if (!ep.empty() && !IsDangerousMacScanRoot(ep)) roots.push_back({fs::path(ep), 3});
     }
 
     std::set<std::string> found;
@@ -1152,7 +1408,7 @@ static std::vector<std::string> FindAdobeApps(const std::vector<std::string>& ex
     return std::vector<std::string>(found.begin(), found.end());
 }
 
-static bool ExportMihomoRulesMac(const std::vector<std::string>& extraPaths, fs::path& outDir, std::string& errOut) {
+static bool ExportMihomoRulesMac(const std::vector<std::string>& extraPaths, fs::path& outDir, std::string& errOut, bool aiPluginMode = false) {
     auto apps = FindAdobeApps(extraPaths);
     std::vector<std::string> appNames;
     std::error_code ec;
@@ -1173,9 +1429,9 @@ static bool ExportMihomoRulesMac(const std::vector<std::string>& extraPaths, fs:
     }
 
     auto domains = GetAdobeDomains();
-    std::string yamlClassical = BuildMihomoClassicalYaml(domains, appNames);
-    std::string yamlDomain = BuildMihomoDomainYaml(domains);
-    std::string listClassical = BuildMihomoClassicalList(domains, appNames);
+    std::string yamlClassical = BuildMihomoClassicalYaml(domains, appNames, aiPluginMode);
+    std::string yamlDomain = BuildMihomoDomainYaml(domains, aiPluginMode);
+    std::string listClassical = BuildMihomoClassicalList(domains, appNames, aiPluginMode);
 
     std::vector<fs::path> candidates = {
         GetHomeDir() / "Downloads/Adobe-Tools-Mihomo-Rules",
@@ -1455,10 +1711,13 @@ static bool TryAutoInstallToApplicationsAndRelaunch() {
 @interface AdobeToolsController : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSURLSessionDownloadDelegate>
 @property (strong, nonatomic) NSWindow* window;
 @property (strong, nonatomic) WKWebView* webView;
+@property (strong, nonatomic) NSURLSession* activeDownloadSession;
 @property (strong, nonatomic) NSURLSessionDownloadTask* activeDownloadTask;
 @property (assign, nonatomic) double downloadStartTime;
 - (void)setupMainMenu;
 - (void)startMacUpdateDownload;
+- (void)startMacDownloadAttemptAtIndex:(size_t)idx;
+- (void)invalidateActiveDownloadSession;
 @end
 
 static std::mutex g_stateMutex;
@@ -1471,13 +1730,218 @@ static void SendLogToUI(const std::string& tag, const std::string& text, bool hi
 
 static std::mutex g_updateMutex;
 static MacReleaseInfo g_cachedRelease;
+static std::vector<GitHubProxyNode> g_activeMacProxyChain;
+static size_t g_activeMacProxyIdx = 0;
 static std::atomic<bool> g_updateBusy{false};
+static std::atomic<bool> g_updateCancel{false};
+static std::atomic<bool> g_speedTestBusy{false};
+
+static bool MacHttpGetSync(const std::string& urlStr, double timeoutSec, NSInteger& outStatus, std::string& outBody, std::string& outErr, bool githubApiHeaders = false) {
+    outStatus = 0;
+    outBody.clear();
+    outErr.clear();
+    if (!IsAllowedMacUpdateUrl(urlStr) && urlStr.rfind("https://a.dove.isdumb.one/", 0) != 0) {
+        outErr = "请求地址不受信任，已拒绝连接";
+        return false;
+    }
+    @autoreleasepool {
+        NSString* nsUrl = [NSString stringWithUTF8String:urlStr.c_str()];
+        NSURL* url = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
+        if (!url) {
+            outErr = "无效的请求地址";
+            return false;
+        }
+        NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:timeoutSec];
+        [req setValue:[NSString stringWithFormat:@"Adobe-Tools/%s", kAppVersion] forHTTPHeaderField:@"User-Agent"];
+        if (githubApiHeaders) {
+            [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSData* respData = nil;
+        __block NSInteger statusCode = 0;
+        __block NSError* reqErr = nil;
+
+        NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+            completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
+                respData = data;
+                reqErr = error;
+                if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                    statusCode = ((NSHTTPURLResponse*)response).statusCode;
+                }
+                dispatch_semaphore_signal(sem);
+            }];
+        [task resume];
+        int64_t waitNs = (int64_t)((timeoutSec + 2.0) * (double)NSEC_PER_SEC);
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, waitNs)) != 0) {
+            [task cancel];
+            outErr = "请求超时";
+            return false;
+        }
+        outStatus = statusCode;
+        if (reqErr) {
+            outErr = reqErr.localizedDescription ? std::string([reqErr.localizedDescription UTF8String]) : "网络请求失败";
+            return false;
+        }
+        if (respData && respData.length > 0) {
+            size_t len = std::min<size_t>(respData.length, 4 * 1024 * 1024);
+            outBody.assign((const char*)respData.bytes, len);
+        }
+        return true;
+    }
+}
+
+static ProxySpeedResult ProbeMacProxySync(const GitHubProxyNode& node, double timeoutSec) {
+    ProxySpeedResult r;
+    r.id = node.id;
+    r.label = node.label;
+    std::string probeUrl = ApplyGitHubProxyUrl(kProxyProbeTargetUrl, node.baseUrl);
+    auto t0 = std::chrono::steady_clock::now();
+    NSInteger sc = 0;
+    std::string body, err;
+    bool ok = MacHttpGetSync(probeUrl, timeoutSec, sc, body, err, false);
+    auto t1 = std::chrono::steady_clock::now();
+    r.elapsedMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    r.status = (int)sc;
+    if (ok && sc >= 200 && sc < 300 && body.find("payload:") != std::string::npos) {
+        r.ok = true;
+    } else {
+        r.ok = false;
+        if (!ok) r.error = "超时/不可达";
+        else if (sc < 200 || sc >= 300) r.error = "HTTP " + std::to_string((int)sc);
+        else r.error = "返回异常内容";
+    }
+    return r;
+}
+
+static std::vector<ProxySpeedResult> SpeedTestGitHubProxiesMacSync(bool saveFast, std::string* outFastestId = nullptr) {
+    std::vector<GitHubProxyNode> list = kGitHubProxies;
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (!cfg.customProxyUrl.empty()) {
+        std::string h = ExtractHostLowerFromUrl(cfg.customProxyUrl);
+        list.insert(list.begin(), {"custom", "自定义 · " + (h.empty() ? cfg.customProxyUrl : h), cfg.customProxyUrl});
+    }
+
+    std::vector<ProxySpeedResult> results(list.size());
+    std::atomic<size_t> cursor{0};
+    size_t workersCount = std::min<size_t>(8, list.size());
+    std::vector<std::thread> workers;
+    workers.reserve(workersCount);
+    for (size_t w = 0; w < workersCount; ++w) {
+        workers.emplace_back([&]() {
+            while (true) {
+                size_t idx = cursor.fetch_add(1);
+                if (idx >= list.size()) break;
+                double tmo = (list[idx].id == "direct") ? 4.5 : 3.2;
+                results[idx] = ProbeMacProxySync(list[idx], tmo);
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+
+    std::sort(results.begin(), results.end(), [](const ProxySpeedResult& a, const ProxySpeedResult& b) {
+        if (a.ok != b.ok) return a.ok;
+        return a.elapsedMs < b.elapsedMs;
+    });
+
+    std::string fastestId;
+    for (const auto& r : results) {
+        if (r.ok) { fastestId = r.id; break; }
+    }
+    if (outFastestId) *outFastestId = fastestId;
+    if (saveFast && !fastestId.empty() && fastestId != "custom") {
+        cfg.lastFastProxyId = fastestId;
+        SaveUpdateConfig(cfg);
+    }
+    return results;
+}
+
+static std::vector<GitHubProxyNode> ResolveUpdateProxyChainMac(const UpdateConfig& cfg, bool allowAutoProbe) {
+    std::vector<GitHubProxyNode> chain;
+    std::set<std::string> seen;
+    auto pushNode = [&](const GitHubProxyNode& n) {
+        if (seen.insert(ToLowerAscii(n.id)).second) chain.push_back(n);
+    };
+
+    if (cfg.proxyMode == "direct") {
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+    if (cfg.proxyMode == "custom" && !cfg.customProxyUrl.empty()) {
+        std::string h = ExtractHostLowerFromUrl(cfg.customProxyUrl);
+        pushNode({"custom", h.empty() ? cfg.customProxyUrl : h, cfg.customProxyUrl});
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+    if (cfg.proxyMode == "manual" && !cfg.proxyId.empty()) {
+        pushNode(FindGitHubProxyById(cfg.proxyId));
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+
+    if (!cfg.lastFastProxyId.empty()) {
+        pushNode(FindGitHubProxyById(cfg.lastFastProxyId));
+    } else if (allowAutoProbe) {
+        auto tested = SpeedTestGitHubProxiesMacSync(true);
+        int added = 0;
+        for (const auto& r : tested) {
+            if (r.ok && r.id != "custom") {
+                pushNode(FindGitHubProxyById(r.id));
+                if (++added >= 3) break;
+            }
+        }
+    }
+    for (size_t i = 0; i < std::min<size_t>(4, kGitHubProxies.size()); ++i) {
+        pushNode(kGitHubProxies[i]);
+    }
+    pushNode(FindGitHubProxyById("direct"));
+    return chain;
+}
+
+static void SpawnSpeedTestProxiesMacAsync() {
+    if (g_speedTestBusy.exchange(true)) return;
+    PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":true,\"results\":[]}}");
+    std::thread([]() {
+        std::string fastestId;
+        auto results = SpeedTestGitHubProxiesMacSync(true, &fastestId);
+        UpdateConfig cfg = LoadUpdateConfig();
+        std::ostringstream oss;
+        oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
+            << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
+            << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
+            << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
+            << "\"results\":[";
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            oss << "{\"id\":\"" << JsonEscape(r.id)
+                << "\",\"label\":\"" << JsonEscape(r.label)
+                << "\",\"ok\":" << (r.ok ? "true" : "false")
+                << ",\"elapsedMs\":" << r.elapsedMs
+                << ",\"status\":" << r.status
+                << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
+                << (i + 1 < results.size() ? "," : "");
+        }
+        oss << "]}}";
+        PostJsonToUI(oss.str());
+        if (!fastestId.empty()) {
+            SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
+        } else {
+            SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
+        }
+        g_speedTestBusy = false;
+    }).detach();
+}
 
 static void PostUpdateStateMac(
     const std::string& state, bool silent, const MacReleaseInfo& rel,
     int progress, int64_t dlBytes, int64_t totBytes, int64_t speedBps,
-    const std::string& msg, const UpdateConfig& cfg)
+    const std::string& msg, const UpdateConfig& cfg,
+    const std::string& proxyId = "", const std::string& proxyLabel = "")
 {
+    GitHubProxyNode disp = GetPrimaryDisplayProxy(cfg);
+    std::string pid = proxyId.empty() ? disp.id : proxyId;
+    std::string plabel = proxyLabel.empty() ? disp.label : proxyLabel;
     std::ostringstream oss;
     oss << "{\"type\":\"updateState\",\"data\":{"
         << "\"state\":\"" << JsonEscape(state) << "\","
@@ -1496,12 +1960,49 @@ static void PostUpdateStateMac(
         << "\"downloadedBytes\":" << dlBytes << ","
         << "\"totalBytes\":" << totBytes << ","
         << "\"speedBps\":" << speedBps << ","
+        << "\"proxyId\":\"" << JsonEscape(pid) << "\","
+        << "\"proxyLabel\":\"" << JsonEscape(plabel) << "\","
         << "\"message\":\"" << JsonEscape(msg) << "\","
         << "\"autoCheck\":" << (cfg.autoCheck ? "true" : "false") << ","
         << "\"ignoredVersion\":\"" << JsonEscape(cfg.ignoredVersion) << "\","
-        << "\"lastChecked\":\"" << JsonEscape(cfg.lastChecked) << "\""
+        << "\"lastChecked\":\"" << JsonEscape(cfg.lastChecked) << "\","
+        << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
+        << "\"selectedProxyId\":\"" << JsonEscape(cfg.proxyId) << "\","
+        << "\"customProxyUrl\":\"" << JsonEscape(cfg.customProxyUrl) << "\","
+        << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
+        << "\"proxies\":" << SerializeProxiesCatalogJson()
         << "}}";
     PostJsonToUI(oss.str());
+}
+
+static bool FetchLatestReleaseMacViaProxyFallback(const UpdateConfig& cfg, MacReleaseInfo& outRel, GitHubProxyNode& usedProxy) {
+    std::string latestPage = std::string("https://github.com/") + kGitHubRepo + "/releases/latest";
+    auto chain = ResolveUpdateProxyChainMac(cfg, false);
+    std::regex tagRe("/releases/tag/(v[0-9]+\\.[0-9]+\\.[0-9]+[^\"'<>\\s?#]*)", std::regex::icase);
+    for (const auto& proxy : chain) {
+        if (proxy.baseUrl.empty()) continue;
+        NSInteger sc = 0;
+        std::string body, err;
+        std::string reqUrl = ApplyGitHubProxyUrl(latestPage, proxy.baseUrl);
+        if (!MacHttpGetSync(reqUrl, 6.5, sc, body, err, false)) continue;
+        if (sc < 200 || sc >= 300 || body.empty()) continue;
+        std::smatch m;
+        if (std::regex_search(body, m, tagRe)) {
+            std::string tag = m[1].str();
+            outRel = MacReleaseInfo{};
+            outRel.tagName = tag;
+            outRel.version = NormalizeVersionTag(tag);
+            outRel.releaseName = "Adobe Tools " + tag;
+            outRel.releaseUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/tag/" + tag;
+            outRel.assetName = "Adobe-Tools-macOS-Universal.pkg";
+            outRel.assetSize = 0;
+            outRel.assetUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/download/" + tag + "/Adobe-Tools-macOS-Universal.pkg";
+            outRel.checksumAssetUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/download/" + tag + "/SHA256SUMS.txt";
+            usedProxy = proxy;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void CheckForUpdatesMacAsync(bool silent) {
@@ -1510,27 +2011,18 @@ static void CheckForUpdatesMacAsync(bool silent) {
     MacReleaseInfo emptyRel;
     PostUpdateStateMac("checking", silent, emptyRel, 0, 0, 0, 0, "正在检查更新...", cfg);
 
-    NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:kDefaultUpdateApiUrl]];
-    NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
-                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                   timeoutInterval:15.0];
-    [req setValue:[NSString stringWithFormat:@"Adobe-Tools/%s", kAppVersion] forHTTPHeaderField:@"User-Agent"];
-    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    std::thread([silent]() {
+        UpdateConfig latestCfg = LoadUpdateConfig();
+        MacReleaseInfo rel;
+        NSInteger status = 0;
+        std::string body, err;
+        bool directOk = MacHttpGetSync(kDefaultUpdateApiUrl, 9.0, status, body, err, true);
+        bool gotRelease = false;
+        GitHubProxyNode usedProxy = GetPrimaryDisplayProxy(latestCfg);
 
-    NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-        completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
-            UpdateConfig latestCfg = LoadUpdateConfig();
-            MacReleaseInfo rel;
-            if (error || !response) {
-                std::string errMsg = error ? std::string([error.localizedDescription UTF8String]) : "网络连接失败";
-                PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0, "检查更新失败：" + errMsg, latestCfg);
-                g_updateBusy = false;
-                return;
-            }
-            NSInteger status = ((NSHTTPURLResponse*)response).statusCode;
+        if (directOk) {
             latestCfg.lastChecked = CurrentTimeIso();
             SaveUpdateConfig(latestCfg);
-
             if (status == 404) {
                 rel.version = kAppVersion;
                 PostUpdateStateMac("no_release", silent, rel, 0, 0, 0, 0,
@@ -1538,88 +2030,104 @@ static void CheckForUpdatesMacAsync(bool silent) {
                 g_updateBusy = false;
                 return;
             }
-            if (status == 403 || status == 429) {
-                PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0,
-                                   "GitHub API 请求频率受限，请稍后再试或直接前往 Releases 页面", latestCfg);
-                g_updateBusy = false;
-                return;
-            }
-            if (status < 200 || status >= 300 || !data) {
-                PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0,
-                                   "检查更新失败（HTTP " + std::to_string((int)status) + "）", latestCfg);
-                g_updateBusy = false;
-                return;
-            }
+            if (status >= 200 && status < 300 && !body.empty()) {
+                @autoreleasepool {
+                    NSData* data = [NSData dataWithBytes:body.data() length:body.size()];
+                    NSError* jsonErr = nil;
+                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
+                    if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary* dict = (NSDictionary*)obj;
+                        auto getStr = [&](NSString* k) -> std::string {
+                            id v = dict[k];
+                            return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : "";
+                        };
+                        rel.tagName = getStr(@"tag_name");
+                        rel.version = NormalizeVersionTag(rel.tagName);
+                        rel.releaseName = getStr(@"name");
+                        if (rel.releaseName.empty()) rel.releaseName = "Adobe Tools " + rel.tagName;
+                        rel.releaseUrl = getStr(@"html_url");
+                        if (rel.releaseUrl.empty()) rel.releaseUrl = kDefaultReleasesPageUrl;
+                        std::string pub = getStr(@"published_at");
+                        rel.publishedAt = pub.size() >= 10 ? pub.substr(0, 10) : pub;
+                        rel.notes = getStr(@"body");
 
-            NSError* jsonErr = nil;
-            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
-            if (jsonErr || ![obj isKindOfClass:[NSDictionary class]]) {
-                PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0, "无法解析更新响应数据", latestCfg);
-                g_updateBusy = false;
-                return;
-            }
+                        NSArray* assets = [dict[@"assets"] isKindOfClass:[NSArray class]] ? dict[@"assets"] : @[];
+                        int bestScore = -1;
+                        for (id item in assets) {
+                            if (![item isKindOfClass:[NSDictionary class]]) continue;
+                            NSDictionary* a = (NSDictionary*)item;
+                            NSString* n = [a[@"name"] isKindOfClass:[NSString class]] ? a[@"name"] : @"";
+                            NSString* u = [a[@"browser_download_url"] isKindOfClass:[NSString class]] ? a[@"browser_download_url"] : @"";
+                            int64_t sz = [a[@"size"] isKindOfClass:[NSNumber class]] ? [a[@"size"] longLongValue] : 0;
+                            std::string name = [n UTF8String];
+                            std::string dlUrl = [u UTF8String];
+                            if (name.empty() || dlUrl.empty()) continue;
 
-            NSDictionary* dict = (NSDictionary*)obj;
-            auto getStr = [&](NSString* k) -> std::string {
-                id v = dict[k];
-                return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : "";
-            };
-            rel.tagName = getStr(@"tag_name");
-            rel.version = NormalizeVersionTag(rel.tagName);
-            rel.releaseName = getStr(@"name");
-            if (rel.releaseName.empty()) rel.releaseName = "Adobe Tools " + rel.tagName;
-            rel.releaseUrl = getStr(@"html_url");
-            if (rel.releaseUrl.empty()) rel.releaseUrl = kDefaultReleasesPageUrl;
-            std::string pub = getStr(@"published_at");
-            rel.publishedAt = pub.size() >= 10 ? pub.substr(0, 10) : pub;
-            rel.notes = getStr(@"body");
-
-            NSArray* assets = [dict[@"assets"] isKindOfClass:[NSArray class]] ? dict[@"assets"] : @[];
-            int bestScore = -1;
-            for (id item in assets) {
-                if (![item isKindOfClass:[NSDictionary class]]) continue;
-                NSDictionary* a = (NSDictionary*)item;
-                NSString* n = [a[@"name"] isKindOfClass:[NSString class]] ? a[@"name"] : @"";
-                NSString* u = [a[@"browser_download_url"] isKindOfClass:[NSString class]] ? a[@"browser_download_url"] : @"";
-                int64_t sz = [a[@"size"] isKindOfClass:[NSNumber class]] ? [a[@"size"] longLongValue] : 0;
-                std::string name = [n UTF8String];
-                std::string dlUrl = [u UTF8String];
-                if (name.empty() || dlUrl.empty()) continue;
-
-                std::string low = ToLowerAscii(name);
-                if (low == "sha256sums.txt" || low == "checksums.txt") {
-                    rel.checksumAssetUrl = dlUrl;
-                    continue;
-                }
-                if (EndsWithNoCase(name, ".dmg") || EndsWithNoCase(name, ".pkg")) {
-                    int score = EndsWithNoCase(name, ".pkg") ? 20 : 10;
-                    if (low.find("universal") != std::string::npos) score += 10;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        rel.assetName = name;
-                        rel.assetSize = sz;
-                        rel.assetUrl = dlUrl;
+                            std::string low = ToLowerAscii(name);
+                            if (low == "sha256sums.txt" || low == "checksums.txt") {
+                                rel.checksumAssetUrl = dlUrl;
+                                continue;
+                            }
+                            if (EndsWithNoCase(name, ".dmg") || EndsWithNoCase(name, ".pkg")) {
+                                int score = EndsWithNoCase(name, ".pkg") ? 20 : 10;
+                                if (low.find("universal") != std::string::npos) score += 10;
+                                if (score > bestScore) {
+                                    bestScore = score;
+                                    rel.assetName = name;
+                                    rel.assetSize = sz;
+                                    rel.assetUrl = dlUrl;
+                                }
+                            }
+                        }
+                        if (!rel.tagName.empty()) gotRelease = true;
                     }
                 }
             }
+        }
 
-            {
-                std::lock_guard<std::mutex> lock(g_updateMutex);
-                g_cachedRelease = rel;
+        if (!gotRelease && latestCfg.proxyMode != "direct") {
+            GitHubProxyNode fbProxy;
+            if (FetchLatestReleaseMacViaProxyFallback(latestCfg, rel, fbProxy)) {
+                gotRelease = true;
+                usedProxy = fbProxy;
+                latestCfg.lastChecked = CurrentTimeIso();
+                if (latestCfg.proxyMode == "auto" && fbProxy.id != "custom" && fbProxy.id != "direct") {
+                    latestCfg.lastFastProxyId = fbProxy.id;
+                }
+                SaveUpdateConfig(latestCfg);
             }
+        }
 
-            if (CompareSemVer(kAppVersion, rel.version) < 0) {
-                std::string msg = "发现新版本 v" + rel.version + "（当前 v" + kAppVersion + "）";
-                PostUpdateStateMac("available", silent, rel, 0, 0, 0, 0, msg, latestCfg);
-                SendLogToUI("OK", "自动更新检查：" + msg, false);
+        if (!gotRelease) {
+            std::string errMsg;
+            if (directOk && (status == 403 || status == 429)) {
+                errMsg = "GitHub API 请求频率受限，可点击「测速」切换加速镜像或直接前往 Releases 页面";
+            } else if (directOk && (status < 200 || status >= 300)) {
+                errMsg = "检查更新失败（HTTP " + std::to_string((int)status) + "）";
             } else {
-                std::string msg = std::string("当前已是最新版本 v") + kAppVersion;
-                PostUpdateStateMac("up_to_date", silent, rel, 0, 0, 0, 0, msg, latestCfg);
-                if (!silent) SendLogToUI("INFO", "自动更新检查：" + msg, false);
+                errMsg = err.empty() ? "检查更新失败，请点击「测速」切换 GitHub 加速代理重试" : ("检查更新失败：" + err);
             }
+            PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0, errMsg, latestCfg);
             g_updateBusy = false;
-        }];
-    [task resume];
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_updateMutex);
+            g_cachedRelease = rel;
+        }
+
+        if (CompareSemVer(kAppVersion, rel.version) < 0) {
+            std::string msg = "发现新版本 v" + rel.version + "（当前 v" + kAppVersion + "）";
+            PostUpdateStateMac("available", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
+            SendLogToUI("OK", "自动更新检查：" + msg, false);
+        } else {
+            std::string msg = std::string("当前已是最新版本 v") + kAppVersion;
+            PostUpdateStateMac("up_to_date", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
+            if (!silent) SendLogToUI("INFO", "自动更新检查：" + msg, false);
+        }
+        g_updateBusy = false;
+    }).detach();
 }
 
 static void PostJsonToUI(const std::string& jsonUtf8) {
@@ -1689,7 +2197,12 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"updateConfig\":{"
         << "\"autoCheck\":" << (updCfg.autoCheck ? "true" : "false") << ","
         << "\"ignoredVersion\":\"" << JsonEscape(updCfg.ignoredVersion) << "\","
-        << "\"lastChecked\":\"" << JsonEscape(updCfg.lastChecked) << "\"},";
+        << "\"lastChecked\":\"" << JsonEscape(updCfg.lastChecked) << "\","
+        << "\"proxyMode\":\"" << JsonEscape(updCfg.proxyMode) << "\","
+        << "\"selectedProxyId\":\"" << JsonEscape(updCfg.proxyId) << "\","
+        << "\"customProxyUrl\":\"" << JsonEscape(updCfg.customProxyUrl) << "\","
+        << "\"lastFastProxyId\":\"" << JsonEscape(updCfg.lastFastProxyId) << "\","
+        << "\"proxies\":" << SerializeProxiesCatalogJson() << "},";
     oss << "\"isAdmin\":true,";
     oss << "\"fwServiceRunning\":true,";
     oss << "\"fwActiveProfileEnabled\":true,";
@@ -1744,60 +2257,48 @@ static void SyncCloudDomainsMacAsync() {
     SendProgressToUI(40, "正在同步最新云端 Adobe 防弹窗域名库...");
 
     std::thread([]() {
-        std::vector<std::pair<std::string, std::string>> sources = {
-            {"a.dove.isdumb.one", kCloudBlocklistPrimary},
-            {"GitHub (a-dove-is-dumb)", kCloudBlocklistMirror}
-        };
+        UpdateConfig cfg = LoadUpdateConfig();
+        std::vector<std::pair<std::string, std::string>> sources;
+        if (cfg.proxyMode != "direct") {
+            auto chain = ResolveUpdateProxyChainMac(cfg, false);
+            int proxyAdded = 0;
+            for (const auto& p : chain) {
+                if (!p.baseUrl.empty()) {
+                    sources.push_back({"GitHub 加速 (" + p.label + ")", ApplyGitHubProxyUrl(kCloudBlocklistMirror, p.baseUrl)});
+                    if (++proxyAdded >= 3) break;
+                }
+            }
+        }
+        sources.push_back({"a.dove.isdumb.one", kCloudBlocklistPrimary});
+        sources.push_back({"GitHub 直连 (a-dove-is-dumb)", kCloudBlocklistMirror});
+
         size_t syncedCount = 0;
         std::string syncedSrc;
         std::string lastErr = "无法连接云端防弹窗域名库";
 
         for (const auto& src : sources) {
-            @autoreleasepool {
-                NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:src.second.c_str()]];
-                NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
-                                                                   cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                               timeoutInterval:15.0];
-                [req setValue:[NSString stringWithFormat:@"Adobe-Tools/%s", kAppVersion] forHTTPHeaderField:@"User-Agent"];
-
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                __block NSData* respData = nil;
-                __block NSInteger statusCode = 0;
-                __block NSError* reqErr = nil;
-
-                NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-                    completionHandler:^(NSData* data, NSURLResponse* response, NSError* error) {
-                        respData = data;
-                        reqErr = error;
-                        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                            statusCode = ((NSHTTPURLResponse*)response).statusCode;
-                        }
-                        dispatch_semaphore_signal(sem);
-                    }];
-                [task resume];
-                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)));
-
-                if (!reqErr && statusCode >= 200 && statusCode < 300 && respData && respData.length > 0) {
-                    std::string body((const char*)respData.bytes, respData.length);
-                    std::set<std::string> parsed;
-                    ParseCloudDomainsText(body, parsed);
-                    if (parsed.size() >= 10) {
-                        std::ostringstream oss;
-                        oss << "# Adobe Tools Cloud Blocklist (" << src.first << ")\n";
-                        oss << "# Synced: " << CurrentTimeIso() << " | Count: " << parsed.size() << "\n";
-                        for (const auto& d : parsed) oss << d << "\n";
-                        if (WriteFileUtf8(GetCloudDomainsPath(), oss.str())) {
-                            syncedCount = parsed.size();
-                            syncedSrc = src.first;
-                            break;
-                        }
-                        lastErr = "无法写入本地缓存文件";
-                    } else {
-                        lastErr = "云端返回的有效 Adobe 域名条数异常";
+            NSInteger statusCode = 0;
+            std::string body, reqErr;
+            if (MacHttpGetSync(src.second, 12.0, statusCode, body, reqErr, false) &&
+                statusCode >= 200 && statusCode < 300 && !body.empty()) {
+                std::set<std::string> parsed;
+                ParseCloudDomainsText(body, parsed);
+                if (parsed.size() >= 10) {
+                    std::ostringstream oss;
+                    oss << "# Adobe Tools Cloud Blocklist (" << src.first << ")\n";
+                    oss << "# Synced: " << CurrentTimeIso() << " | Count: " << parsed.size() << "\n";
+                    for (const auto& d : parsed) oss << d << "\n";
+                    if (WriteFileUtf8(GetCloudDomainsPath(), oss.str())) {
+                        syncedCount = parsed.size();
+                        syncedSrc = src.first;
+                        break;
                     }
-                } else if (reqErr) {
-                    lastErr = [reqErr.localizedDescription UTF8String];
+                    lastErr = "无法写入本地缓存文件";
+                } else {
+                    lastErr = "云端返回的有效 Adobe 域名条数异常";
                 }
+            } else if (!reqErr.empty()) {
+                lastErr = reqErr;
             }
         }
 
@@ -2336,6 +2837,10 @@ static void ExecuteMacRevert() {
         [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
             if (result == NSModalResponseOK && panel.URL) {
                 std::string chosen = [panel.URL.path UTF8String];
+                if (IsDangerousMacScanRoot(chosen)) {
+                    SendLogToUI("WARN", "为防止误扫系统目录，已拒绝添加：" + chosen + "（请选择具体的 Adobe 安装文件夹）", false);
+                    return;
+                }
                 {
                     std::lock_guard<std::mutex> lock(g_stateMutex);
                     if (std::find(g_extraPaths.begin(), g_extraPaths.end(), chosen) == g_extraPaths.end()) {
@@ -2375,25 +2880,30 @@ static void ExecuteMacRevert() {
             if (u) [[NSWorkspace sharedWorkspace] openURL:u];
         }
     } else if (cmd == "selftest") {
+        if (g_workerBusy.exchange(true)) return;
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 21 项 Hosts、自动更新、Mihomo、安全过滤与 AI 插件模式自检：", false);
-            RunSelfTestEngine(SendLogToUI);
+            SendLogToUI("STEP", "开始运行内置 23 项 Hosts、自动更新、GitHub 代理、Mihomo 与安全过滤自检：", false);
+            int fails = RunSelfTestEngine(SendLogToUI);
+            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (23/23 PASS)" : "自检发现异常");
+            PostJsonToUI(BuildStatusJsonPayload());
+            g_workerBusy = false;
         }).detach();
     } else if (cmd == "repairNetwork") {
         ExecuteMacNetworkRepair();
     } else if (cmd == "syncCloudDomains") {
         SyncCloudDomainsMacAsync();
     } else if (cmd == "exportMihomoRules") {
+        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", LoadSavedAiPluginMode());
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
-        std::thread([extraCopy]() {
+        std::thread([extraCopy, aiPluginMode]() {
             fs::path outDir;
             std::string err;
-            if (ExportMihomoRulesMac(extraCopy, outDir, err)) {
-                SendLogToUI("OK", "已导出 Mihomo 防侧漏规则集至: " + outDir.string(), false);
+            if (ExportMihomoRulesMac(extraCopy, outDir, err, aiPluginMode)) {
+                SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + outDir.string(), false);
                 PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(outDir.string()) + "\"}");
                 std::string targetFile = (outDir / "adobe-block.yaml").string();
                 dispatch_async(dispatch_get_main_queue(), ^{
@@ -2404,15 +2914,19 @@ static void ExecuteMacRevert() {
                 SendLogToUI("WARN", "导出 Mihomo 规则集失败：" + err, false);
             }
         }).detach();
+    } else if (cmd == "speedTestProxies") {
+        SpawnSpeedTestProxiesMacAsync();
     } else if (cmd == "checkUpdate") {
         CheckForUpdatesMacAsync(JsonGetBool(jsonMsg, "silent", false));
     } else if (cmd == "downloadUpdate") {
         [self startMacUpdateDownload];
     } else if (cmd == "cancelUpdate") {
+        g_updateCancel = true;
         if (self.activeDownloadTask) {
             [self.activeDownloadTask cancel];
             self.activeDownloadTask = nil;
         }
+        [self invalidateActiveDownloadSession];
     } else if (cmd == "setUpdateConfig") {
         UpdateConfig cfg = LoadUpdateConfig();
         if (jsonMsg.find("\"autoCheck\"") != std::string::npos) {
@@ -2420,6 +2934,17 @@ static void ExecuteMacRevert() {
         }
         if (jsonMsg.find("\"ignoredVersion\"") != std::string::npos) {
             cfg.ignoredVersion = JsonGetString(jsonMsg, "ignoredVersion");
+        }
+        if (jsonMsg.find("\"proxyMode\"") != std::string::npos) {
+            std::string pm = ToLowerAscii(Trim(JsonGetString(jsonMsg, "proxyMode")));
+            if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
+        }
+        if (jsonMsg.find("\"proxyId\"") != std::string::npos) {
+            cfg.proxyId = Trim(JsonGetString(jsonMsg, "proxyId"));
+        }
+        if (jsonMsg.find("\"customProxyUrl\"") != std::string::npos) {
+            std::string rawCustom = Trim(JsonGetString(jsonMsg, "customProxyUrl"));
+            cfg.customProxyUrl = rawCustom.empty() ? "" : NormalizeProxyBaseUrl(rawCustom);
         }
         SaveUpdateConfig(cfg);
         MacReleaseInfo rel;
@@ -2438,8 +2963,16 @@ static void ExecuteMacRevert() {
     }
 }
 
+- (void)invalidateActiveDownloadSession {
+    if (self.activeDownloadSession) {
+        [self.activeDownloadSession finishTasksAndInvalidate];
+        self.activeDownloadSession = nil;
+    }
+}
+
 - (void)startMacUpdateDownload {
     if (g_updateBusy.exchange(true)) return;
+    g_updateCancel = false;
     MacReleaseInfo rel;
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
@@ -2451,13 +2984,64 @@ static void ExecuteMacRevert() {
         g_updateBusy = false;
         return;
     }
-    PostUpdateStateMac("downloading", false, rel, 0, 0, rel.assetSize, 0, "正在下载 " + rel.assetName + "...", cfg);
-    SendLogToUI("STEP", "开始下载 macOS 更新包：" + rel.assetName, false);
+    if (cfg.proxyMode == "auto" && cfg.lastFastProxyId.empty()) {
+        PostUpdateStateMac("downloading", false, rel, 0, 0, rel.assetSize, 0, "正在自动优选最快的 GitHub 加速节点...", cfg);
+    }
+    std::thread([self, rel, cfg]() {
+        auto chain = ResolveUpdateProxyChainMac(cfg, cfg.proxyMode == "auto");
+        {
+            std::lock_guard<std::mutex> lock(g_updateMutex);
+            g_activeMacProxyChain = chain;
+            g_activeMacProxyIdx = 0;
+        }
+        if (g_updateCancel.load()) {
+            PostUpdateStateMac("available", false, rel, 0, 0, 0, 0, "已取消下载更新", LoadUpdateConfig());
+            g_updateBusy = false;
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startMacDownloadAttemptAtIndex:0];
+        });
+    }).detach();
+}
 
+- (void)startMacDownloadAttemptAtIndex:(size_t)idx {
+    MacReleaseInfo rel;
+    GitHubProxyNode proxy;
+    bool hasProxy = false;
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        rel = g_cachedRelease;
+        if (idx < g_activeMacProxyChain.size()) {
+            proxy = g_activeMacProxyChain[idx];
+            g_activeMacProxyIdx = idx;
+            hasProxy = true;
+        }
+    }
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (!hasProxy) {
+        PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "所有 GitHub 加速镜像与直连均下载失败", cfg);
+        g_updateBusy = false;
+        return;
+    }
+    std::string finalUrl = ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl);
+    if (!IsAllowedMacUpdateUrl(finalUrl)) {
+        [self startMacDownloadAttemptAtIndex:idx + 1];
+        return;
+    }
+    std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
+    PostUpdateStateMac("downloading", false, rel, 0, 0, rel.assetSize, 0,
+                       "正在通过 " + viaTag + " 下载 " + rel.assetName + "...", cfg, proxy.id, proxy.label);
+    SendLogToUI("STEP", "开始通过 " + viaTag + " 下载 macOS 更新包：" + rel.assetName, false);
+
+    [self invalidateActiveDownloadSession];
     self.downloadStartTime = CFAbsoluteTimeGetCurrent();
-    NSURLSessionConfiguration* scfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    NSURLSessionConfiguration* scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    scfg.timeoutIntervalForRequest = 20.0;
+    scfg.timeoutIntervalForResource = 300.0;
     NSURLSession* session = [NSURLSession sessionWithConfiguration:scfg delegate:self delegateQueue:nil];
-    NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:rel.assetUrl.c_str()]];
+    self.activeDownloadSession = session;
+    NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:finalUrl.c_str()]];
     self.activeDownloadTask = [session downloadTaskWithURL:u];
     [self.activeDownloadTask resume];
 }
@@ -2468,28 +3052,56 @@ static void ExecuteMacRevert() {
  totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
     MacReleaseInfo rel;
+    GitHubProxyNode proxy = FindGitHubProxyById("direct");
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         rel = g_cachedRelease;
+        if (g_activeMacProxyIdx < g_activeMacProxyChain.size()) proxy = g_activeMacProxyChain[g_activeMacProxyIdx];
     }
     int64_t tot = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : rel.assetSize;
     double elapsed = std::max(0.05, CFAbsoluteTimeGetCurrent() - self.downloadStartTime);
     int64_t speed = (int64_t)((double)totalBytesWritten / elapsed);
     int pct = tot > 0 ? (int)std::min<int64_t>(99, (totalBytesWritten * 100) / tot) : 50;
+    std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
     PostUpdateStateMac("downloading", false, rel, pct, totalBytesWritten, tot, speed,
-                       "正在下载 " + rel.assetName + "...", LoadUpdateConfig());
+                       "正在通过 " + viaTag + " 下载 " + rel.assetName + "...", LoadUpdateConfig(), proxy.id, proxy.label);
 }
 
 - (void)URLSession:(NSURLSession*)session
       downloadTask:(NSURLSessionDownloadTask*)downloadTask
 didFinishDownloadingToURL:(NSURL*)location {
     MacReleaseInfo rel;
+    GitHubProxyNode proxy = FindGitHubProxyById("direct");
+    size_t curIdx = 0;
+    size_t chainSize = 0;
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         rel = g_cachedRelease;
+        curIdx = g_activeMacProxyIdx;
+        chainSize = g_activeMacProxyChain.size();
+        if (curIdx < chainSize) proxy = g_activeMacProxyChain[curIdx];
     }
+    [session finishTasksAndInvalidate];
+    if (self.activeDownloadSession == session) self.activeDownloadSession = nil;
+    self.activeDownloadTask = nil;
+
+    NSInteger httpCode = 0;
+    if ([downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        httpCode = ((NSHTTPURLResponse*)downloadTask.response).statusCode;
+    }
+    if (httpCode < 200 || httpCode >= 300) {
+        if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
+            SendLogToUI("WARN", "当前下载节点返回 HTTP " + std::to_string((int)httpCode) + "，自动切换备用节点重试...", false);
+            dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
+            return;
+        }
+        PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "下载服务器返回 HTTP " + std::to_string((int)httpCode), LoadUpdateConfig());
+        g_updateBusy = false;
+        return;
+    }
+
     UpdateConfig cfg = LoadUpdateConfig();
-    PostUpdateStateMac("verifying", false, rel, 100, rel.assetSize, rel.assetSize, 0, "正在校验下载的安装包...", cfg);
+    PostUpdateStateMac("verifying", false, rel, 100, rel.assetSize, rel.assetSize, 0, "正在校验下载的安装包...", cfg, proxy.id, proxy.label);
 
     fs::path destDir = GetHomeDir() / "Downloads";
     std::error_code ec;
@@ -2502,55 +3114,93 @@ didFinishDownloadingToURL:(NSURL*)location {
     if (![[NSFileManager defaultManager] copyItemAtURL:location toURL:destUrl error:&moveErr]) {
         std::string errMsg = moveErr ? std::string([moveErr.localizedDescription UTF8String]) : "保存安装包失败";
         PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, errMsg, cfg);
-        self.activeDownloadTask = nil;
+        g_updateBusy = false;
+        return;
+    }
+
+    // Sanity check file size (avoid HTML error pages from misbehaving proxies)
+    auto fileSize = fs::file_size(destPath, ec);
+    if (ec || fileSize < 32768) {
+        fs::remove(destPath, ec);
+        if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
+            SendLogToUI("WARN", "下载文件体积异常，自动切换备用加速节点重试...", false);
+            dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
+            return;
+        }
+        PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "下载的安装包体积异常，请切换镜像重试", cfg);
         g_updateBusy = false;
         return;
     }
 
     if (!rel.checksumAssetUrl.empty()) {
-        NSURL* sumUrl = [NSURL URLWithString:[NSString stringWithUTF8String:rel.checksumAssetUrl.c_str()]];
-        NSData* sumData = [NSData dataWithContentsOfURL:sumUrl];
-        if (sumData) {
-            std::string sumStr((const char*)sumData.bytes, sumData.length);
-            std::string expected = ParseExpectedSha256(sumStr, rel.assetName);
-            if (!expected.empty()) {
-                std::string actual;
-                if (!ComputeFileSha256Hex(destPath, actual) || actual != expected) {
-                    fs::remove(destPath, ec);
-                    PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "SHA-256 完整性校验失败，已删除安装包", cfg);
-                    self.activeDownloadTask = nil;
-                    g_updateBusy = false;
-                    return;
+        std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
+        if (!proxy.baseUrl.empty()) sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, proxy.baseUrl));
+        for (const auto& sumUrl : sumUrls) {
+            NSInteger sc = 0;
+            std::string sumStr, sumErr;
+            if (MacHttpGetSync(sumUrl, 10.0, sc, sumStr, sumErr, false) && sc >= 200 && sc < 300) {
+                std::string expected = ParseExpectedSha256(sumStr, rel.assetName);
+                if (!expected.empty()) {
+                    std::string actual;
+                    if (!ComputeFileSha256Hex(destPath, actual) || actual != expected) {
+                        fs::remove(destPath, ec);
+                        if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
+                            SendLogToUI("WARN", "SHA-256 校验未通过，自动切换备用节点重新下载...", false);
+                            dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
+                            return;
+                        }
+                        PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "SHA-256 完整性校验失败，已删除安装包", cfg);
+                        g_updateBusy = false;
+                        return;
+                    }
+                    SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
+                    break;
                 }
             }
         }
     }
 
+    if (cfg.proxyMode == "auto" && proxy.id != "custom" && proxy.id != "direct") {
+        cfg.lastFastProxyId = proxy.id;
+        SaveUpdateConfig(cfg);
+    }
+
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSWorkspace sharedWorkspace] openURL:destUrl];
     });
-    PostUpdateStateMac("ready_to_install", false, rel, 100, rel.assetSize, rel.assetSize, 0,
-                       "已下载至 ~/Downloads/" + rel.assetName + " 并为您自动打开安装程序", cfg);
+    PostUpdateStateMac("ready_to_install", false, rel, 100, (int64_t)fileSize, (int64_t)fileSize, 0,
+                       "已下载至 ~/Downloads/" + rel.assetName + " 并为您自动打开安装程序", cfg, proxy.id, proxy.label);
     SendLogToUI("DONE", "macOS 更新包已下载并打开：" + destPath.string(), true);
-    self.activeDownloadTask = nil;
     g_updateBusy = false;
 }
 
 - (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
+    [session finishTasksAndInvalidate];
+    if (self.activeDownloadSession == session) self.activeDownloadSession = nil;
     if (!error) return;
     MacReleaseInfo rel;
+    size_t curIdx = 0;
+    size_t chainSize = 0;
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         rel = g_cachedRelease;
-    }
-    UpdateConfig cfg = LoadUpdateConfig();
-    if (error.code == NSURLErrorCancelled) {
-        PostUpdateStateMac("available", false, rel, 0, 0, 0, 0, "已取消下载更新", cfg);
-    } else {
-        std::string errMsg = [error.localizedDescription UTF8String];
-        PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "下载失败：" + errMsg, cfg);
+        curIdx = g_activeMacProxyIdx;
+        chainSize = g_activeMacProxyChain.size();
     }
     self.activeDownloadTask = nil;
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (error.code == NSURLErrorCancelled || g_updateCancel.load()) {
+        PostUpdateStateMac("available", false, rel, 0, 0, 0, 0, "已取消下载更新", cfg);
+        g_updateBusy = false;
+        return;
+    }
+    std::string errMsg = error.localizedDescription ? std::string([error.localizedDescription UTF8String]) : "网络错误";
+    if (curIdx + 1 < chainSize) {
+        SendLogToUI("WARN", "当前加速节点下载失败（" + errMsg + "），自动切换备用节点重试...", false);
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
+        return;
+    }
+    PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "下载失败：" + errMsg, cfg);
     g_updateBusy = false;
 }
 

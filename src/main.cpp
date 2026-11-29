@@ -17,6 +17,7 @@
 #include <comdef.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#include <tlhelp32.h>
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
@@ -219,11 +220,237 @@ static bool JsonGetBool(const std::string& json, const std::string& key, bool de
     return defaultVal;
 }
 
+static void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out += static_cast<char>(cp);
+    } else if (cp <= 0x7FF) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0x10FFFF) {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+struct JsonValue {
+    enum class Type { Null, Bool, Number, String, Array, Object };
+    Type type = Type::Null;
+    bool boolVal = false;
+    int64_t intVal = 0;
+    double numVal = 0.0;
+    std::string strVal;
+    std::vector<JsonValue> arrVal;
+    std::map<std::string, JsonValue> objVal;
+
+    bool IsNull() const { return type == Type::Null; }
+    bool IsBool() const { return type == Type::Bool; }
+    bool IsNumber() const { return type == Type::Number; }
+    bool IsString() const { return type == Type::String; }
+    bool IsArray() const { return type == Type::Array; }
+    bool IsObject() const { return type == Type::Object; }
+
+    const JsonValue& Get(const std::string& key) const {
+        static const JsonValue kNull;
+        if (type != Type::Object) return kNull;
+        auto it = objVal.find(key);
+        return it != objVal.end() ? it->second : kNull;
+    }
+
+    std::string AsString(const std::string& def = "") const {
+        return type == Type::String ? strVal : def;
+    }
+
+    int64_t AsInt64(int64_t def = 0) const {
+        return type == Type::Number ? intVal : def;
+    }
+
+    bool AsBool(bool def = false) const {
+        return type == Type::Bool ? boolVal : def;
+    }
+};
+
+class JsonParser {
+    const std::string& s;
+    size_t pos = 0;
+    int depth = 0;
+
+    void SkipWs() {
+        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
+    }
+
+    bool ParseHex4(uint32_t& out) {
+        if (pos + 4 > s.size()) return false;
+        out = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s[pos++];
+            out <<= 4;
+            if (c >= '0' && c <= '9') out |= (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') out |= (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') out |= (uint32_t)(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    bool ParseString(std::string& out) {
+        if (pos >= s.size() || s[pos] != '\"') return false;
+        pos++;
+        out.clear();
+        while (pos < s.size()) {
+            char c = s[pos++];
+            if (c == '\"') return true;
+            if (c == '\\') {
+                if (pos >= s.size()) return false;
+                char esc = s[pos++];
+                switch (esc) {
+                    case '\"': out += '\"'; break;
+                    case '\\': out += '\\'; break;
+                    case '/':  out += '/'; break;
+                    case 'b':  out += '\b'; break;
+                    case 'f':  out += '\f'; break;
+                    case 'n':  out += '\n'; break;
+                    case 'r':  out += '\r'; break;
+                    case 't':  out += '\t'; break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!ParseHex4(cp)) return false;
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                            size_t saved = pos;
+                            pos += 2;
+                            uint32_t low = 0;
+                            if (ParseHex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+                                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                            } else {
+                                pos = saved;
+                            }
+                        }
+                        AppendUtf8Codepoint(out, cp);
+                        break;
+                    }
+                    default: out += esc; break;
+                }
+            } else {
+                out += c;
+            }
+        }
+        return false;
+    }
+
+    bool ParseNumber(JsonValue& out) {
+        size_t start = pos;
+        if (pos < s.size() && s[pos] == '-') pos++;
+        if (pos >= s.size() || !std::isdigit((unsigned char)s[pos])) return false;
+        while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
+        bool isFloat = false;
+        if (pos < s.size() && s[pos] == '.') {
+            isFloat = true;
+            pos++;
+            while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            isFloat = true;
+            pos++;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) pos++;
+            while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
+        }
+        std::string token = s.substr(start, pos - start);
+        out.type = JsonValue::Type::Number;
+        try {
+            out.numVal = std::stod(token);
+            out.intVal = isFloat ? static_cast<int64_t>(out.numVal) : std::stoll(token);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    bool ParseArray(JsonValue& out) {
+        if (pos >= s.size() || s[pos] != '[') return false;
+        pos++;
+        out.type = JsonValue::Type::Array;
+        SkipWs();
+        if (pos < s.size() && s[pos] == ']') { pos++; return true; }
+        while (pos < s.size()) {
+            JsonValue elem;
+            if (!ParseValue(elem)) return false;
+            out.arrVal.push_back(std::move(elem));
+            SkipWs();
+            if (pos < s.size() && s[pos] == ',') { pos++; continue; }
+            if (pos < s.size() && s[pos] == ']') { pos++; return true; }
+            return false;
+        }
+        return false;
+    }
+
+    bool ParseObject(JsonValue& out) {
+        if (pos >= s.size() || s[pos] != '{') return false;
+        pos++;
+        out.type = JsonValue::Type::Object;
+        SkipWs();
+        if (pos < s.size() && s[pos] == '}') { pos++; return true; }
+        while (pos < s.size()) {
+            SkipWs();
+            std::string key;
+            if (!ParseString(key)) return false;
+            SkipWs();
+            if (pos >= s.size() || s[pos] != ':') return false;
+            pos++;
+            JsonValue val;
+            if (!ParseValue(val)) return false;
+            out.objVal[std::move(key)] = std::move(val);
+            SkipWs();
+            if (pos < s.size() && s[pos] == ',') { pos++; continue; }
+            if (pos < s.size() && s[pos] == '}') { pos++; return true; }
+            return false;
+        }
+        return false;
+    }
+
+public:
+    explicit JsonParser(const std::string& input) : s(input) {}
+
+    bool ParseValue(JsonValue& out) {
+        if (++depth > 64) return false;
+        SkipWs();
+        bool ok = false;
+        if (pos < s.size()) {
+            char c = s[pos];
+            if (c == '{') ok = ParseObject(out);
+            else if (c == '[') ok = ParseArray(out);
+            else if (c == '\"') {
+                out.type = JsonValue::Type::String;
+                ok = ParseString(out.strVal);
+            } else if (c == '-' || std::isdigit((unsigned char)c)) {
+                ok = ParseNumber(out);
+            } else if (s.compare(pos, 4, "true") == 0) {
+                pos += 4; out.type = JsonValue::Type::Bool; out.boolVal = true; ok = true;
+            } else if (s.compare(pos, 5, "false") == 0) {
+                pos += 5; out.type = JsonValue::Type::Bool; out.boolVal = false; ok = true;
+            } else if (s.compare(pos, 4, "null") == 0) {
+                pos += 4; out.type = JsonValue::Type::Null; ok = true;
+            }
+        }
+        depth--;
+        return ok;
+    }
+};
+
+static bool ParseJson(const std::string& input, JsonValue& out) {
+    JsonParser parser(input);
+    return parser.ParseValue(out);
+}
+
 // ============================================================================
 // Constants & Built-in Domains
 // ============================================================================
 
-static const char* kAppVersion             = "2.3.0";
+static const char* kAppVersion             = "2.3.1";
 static const char* kGitHubRepo             = "Rita6333/Adobe-Tools";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
@@ -440,16 +667,42 @@ static int RunHiddenCommand(const std::wstring& cmdLine) {
     return (int)exitCode;
 }
 
+static std::string DecodeTextBytesToUtf8(const std::string& raw) {
+    if (raw.size() >= 3 &&
+        (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) {
+        return raw.substr(3);
+    }
+    if (raw.size() >= 2 &&
+        (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        size_t wlen = (raw.size() - 2) / 2;
+        std::wstring ws(wlen, L'\0');
+        for (size_t i = 0; i < wlen; ++i) {
+            uint16_t lo = (unsigned char)raw[2 + i * 2];
+            uint16_t hi = (unsigned char)raw[2 + i * 2 + 1];
+            ws[i] = static_cast<wchar_t>(lo | (hi << 8));
+        }
+        return WideToUtf8(ws);
+    }
+    if (raw.size() >= 2 &&
+        (unsigned char)raw[0] == 0xFE && (unsigned char)raw[1] == 0xFF) {
+        size_t wlen = (raw.size() - 2) / 2;
+        std::wstring ws(wlen, L'\0');
+        for (size_t i = 0; i < wlen; ++i) {
+            uint16_t hi = (unsigned char)raw[2 + i * 2];
+            uint16_t lo = (unsigned char)raw[2 + i * 2 + 1];
+            ws[i] = static_cast<wchar_t>(lo | (hi << 8));
+        }
+        return WideToUtf8(ws);
+    }
+    return raw;
+}
+
 static std::string ReadFileUtf8(const fs::path& p) {
     std::ifstream ifs(p, std::ios::binary);
     if (!ifs) return "";
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    std::string s = oss.str();
-    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF) {
-        s.erase(0, 3);
-    }
-    return s;
+    return DecodeTextBytesToUtf8(oss.str());
 }
 
 static bool WriteFileUtf8(const fs::path& p, const std::string& content) {
@@ -459,8 +712,9 @@ static bool WriteFileUtf8(const fs::path& p, const std::string& content) {
         }
         if (fs::exists(p)) {
             DWORD attr = GetFileAttributesW(p.wstring().c_str());
-            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
-                SetFileAttributesW(p.wstring().c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+            const DWORD kBlockingAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & kBlockingAttrs)) {
+                SetFileAttributesW(p.wstring().c_str(), attr & ~kBlockingAttrs);
             }
         }
         std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
@@ -555,13 +809,19 @@ static std::vector<std::string> GetAdobeDomains() {
         while (std::getline(iss, line)) {
             std::string t = Trim(line);
             if (t.empty() || t[0] == '#') continue;
+            size_t hashPos = t.find('#');
+            if (hashPos != std::string::npos) t = Trim(t.substr(0, hashPos));
+            if (t.empty()) continue;
             std::istringstream ls(t);
             std::string tok, lastTok;
             while (ls >> tok) lastTok = tok;
             lastTok = ToLowerAscii(Trim(lastTok));
-            if (!lastTok.empty() && lastTok[0] != '#') {
-                uniqueDomains.insert(lastTok);
+            if (lastTok.empty() || lastTok[0] == '#' ||
+                lastTok == "localhost" || lastTok == "localhost.localdomain" ||
+                lastTok == "127.0.0.1" || lastTok == "::1" || lastTok == "0.0.0.0") {
+                continue;
             }
+            uniqueDomains.insert(lastTok);
         }
     }
     return std::vector<std::string>(uniqueDomains.begin(), uniqueDomains.end());
@@ -1297,9 +1557,11 @@ static int ClearFirewallRules() {
     INetFwPolicy2* pPolicy = nullptr;
     HRESULT hr = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pPolicy);
     int removed = 0;
+    bool comOk = false;
     if (SUCCEEDED(hr) && pPolicy) {
         INetFwRules* pRules = nullptr;
         if (SUCCEEDED(pPolicy->get_Rules(&pRules)) && pRules) {
+            comOk = true;
             std::vector<BSTR> namesToRemove;
             IUnknown* pUnk = nullptr;
             if (SUCCEEDED(pRules->get__NewEnum(&pUnk)) && pUnk) {
@@ -1333,8 +1595,11 @@ static int ClearFirewallRules() {
         }
         pPolicy->Release();
     }
-    RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"Zaka Adobe Block\"");
-    RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"ZakaAdobeBlock\"");
+    // Only invoke netsh fallback if COM failed or residual rules remain (saves ~1s per Apply/Revert)
+    if (!comOk || CountFirewallRules() > 0) {
+        RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"Zaka Adobe Block\"");
+        RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"ZakaAdobeBlock\"");
+    }
     return removed;
 }
 
@@ -1511,10 +1776,20 @@ struct ServiceOrTaskInfo {
     std::string startMode;
 };
 
+static bool IsSelfToolStringW(const std::wstring& lower) {
+    return lower.find(L"adobe tools") != std::wstring::npos ||
+           lower.find(L"adobetools") != std::wstring::npos ||
+           lower.find(L"zakaadobeblock") != std::wstring::npos ||
+           lower.find(L"zakaadobenetworkblock") != std::wstring::npos ||
+           lower.find(L"zaka adobe") != std::wstring::npos;
+}
+
 static bool IsAdobeService(const std::wstring& name, const std::wstring& display, const std::wstring& binPath) {
     std::wstring ln = ToLowerWide(name);
     std::wstring ld = ToLowerWide(display);
     std::wstring lp = ToLowerWide(binPath);
+    if (IsSelfToolStringW(ln) || IsSelfToolStringW(ld) || IsSelfToolStringW(lp))
+        return false;
     if (ln == L"agsservice" || ln == L"agmservice" || ln == L"adobearmservice" || ln == L"adobeupdateservice")
         return true;
     if (ln.find(L"adobe") != std::wstring::npos ||
@@ -1609,9 +1884,15 @@ static void TraverseTaskFolder(ITaskFolder* folder, std::vector<ServiceOrTaskInf
                 std::wstring wPath = bPath ? bPath : L"";
                 std::wstring wXml  = bXml  ? bXml  : L"";
 
-                bool isAdobe = (ToLowerWide(wName).find(L"adobe") != std::wstring::npos) ||
-                               (ToLowerWide(wPath).find(L"adobe") != std::wstring::npos) ||
-                               (ToLowerWide(wXml).find(L"adobe") != std::wstring::npos);
+                std::wstring wNameLow = ToLowerWide(wName);
+                std::wstring wPathLow = ToLowerWide(wPath);
+                std::wstring wXmlLow  = ToLowerWide(wXml);
+
+                bool isSelf = IsSelfToolStringW(wNameLow) || IsSelfToolStringW(wPathLow) || IsSelfToolStringW(wXmlLow);
+                bool isAdobe = !isSelf && (
+                               (wNameLow.find(L"adobe") != std::wstring::npos) ||
+                               (wPathLow.find(L"adobe") != std::wstring::npos) ||
+                               (wXmlLow.find(L"adobe") != std::wstring::npos));
 
                 if (isAdobe) {
                     std::wstring folderPath = L"\\";
@@ -1695,35 +1976,48 @@ struct SavedState {
     std::vector<std::tuple<std::string, std::string, std::string>> tasks; // TaskPath, TaskName, State
 };
 
-static SavedState LoadSavedState() {
+static SavedState ParseSavedStateJson(const std::string& json) {
     SavedState st;
-    fs::path p = GetStateFilePath();
-    if (!fs::exists(p)) return st;
-    std::string json = ReadFileUtf8(p);
+    if (json.empty()) return st;
+    JsonValue root;
+    if (ParseJson(json, root) && root.IsObject()) {
+        st.created = root.Get("created").AsString("");
+        st.exeCount = (int)root.Get("exeCount").AsInt64(0);
+        const JsonValue& svcs = root.Get("services");
+        if (svcs.IsArray()) {
+            for (const auto& item : svcs.arrVal) {
+                if (!item.IsObject()) continue;
+                std::string name = item.Get("Name").AsString();
+                std::string mode = item.Get("StartMode").AsString();
+                if (!name.empty()) st.services.push_back({name, mode});
+            }
+        }
+        const JsonValue& tasks = root.Get("tasks");
+        if (tasks.IsArray()) {
+            for (const auto& item : tasks.arrVal) {
+                if (!item.IsObject()) continue;
+                std::string tName = item.Get("TaskName").AsString();
+                std::string tPath = item.Get("TaskPath").AsString();
+                std::string tState = item.Get("State").AsString();
+                if (!tName.empty()) st.tasks.push_back({tPath, tName, tState});
+            }
+        }
+        return st;
+    }
     st.created = JsonGetString(json, "created");
-
-    // Extract service records
-    std::regex svcRe("\\{[^{}]*\"Name\"\\s*:\\s*\"([^\"]+)\"[^{}]*\"StartMode\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", std::regex::icase);
-    auto svcBegin = std::sregex_iterator(json.begin(), json.end(), svcRe);
-    auto svcEnd   = std::sregex_iterator();
-    for (auto it = svcBegin; it != svcEnd; ++it) {
-        st.services.push_back({(*it)[1].str(), (*it)[2].str()});
-    }
-
-    // Extract task records
-    std::regex taskRe("\\{[^{}]*\"TaskName\"\\s*:\\s*\"([^\"]+)\"[^{}]*\"TaskPath\"\\s*:\\s*\"([^\"]+)\"[^{}]*\"State\"\\s*:\\s*\"([^\"]+)\"[^{}]*\\}", std::regex::icase);
-    auto tBegin = std::sregex_iterator(json.begin(), json.end(), taskRe);
-    for (auto it = tBegin; it != svcEnd; ++it) {
-        st.tasks.push_back({(*it)[2].str(), (*it)[1].str(), (*it)[3].str()});
-    }
     return st;
 }
 
-static void SaveAppState(const SavedState& newState) {
-    SavedState existing = LoadSavedState();
+static std::string SerializeSavedStateJson(const SavedState& newState, const SavedState& existing) {
     std::map<std::string, std::string> origSvcModes;
     for (const auto& kv : existing.services) {
         if (ToLowerAscii(kv.second) != "disabled") origSvcModes[kv.first] = kv.second;
+    }
+    std::map<std::string, std::string> origTaskStates;
+    for (const auto& t : existing.tasks) {
+        if (ToLowerAscii(std::get<2>(t)) != "disabled") {
+            origTaskStates[ToLowerAscii(std::get<0>(t) + "|" + std::get<1>(t))] = std::get<2>(t);
+        }
     }
 
     std::ostringstream oss;
@@ -1744,13 +2038,29 @@ static void SaveAppState(const SavedState& newState) {
     oss << "  \"tasks\": [\r\n";
     for (size_t i = 0; i < newState.tasks.size(); ++i) {
         const auto& t = newState.tasks[i];
-        oss << "    { \"TaskName\": \"" << JsonEscape(std::get<1>(t))
-            << "\", \"TaskPath\": \"" << JsonEscape(std::get<0>(t))
-            << "\", \"State\": \"" << JsonEscape(std::get<2>(t)) << "\" }"
+        std::string tPath = std::get<0>(t);
+        std::string tName = std::get<1>(t);
+        std::string tState = std::get<2>(t);
+        std::string tKey = ToLowerAscii(tPath + "|" + tName);
+        if (origTaskStates.count(tKey)) tState = origTaskStates[tKey];
+        oss << "    { \"TaskName\": \"" << JsonEscape(tName)
+            << "\", \"TaskPath\": \"" << JsonEscape(tPath)
+            << "\", \"State\": \"" << JsonEscape(tState) << "\" }"
             << (i + 1 < newState.tasks.size() ? "," : "") << "\r\n";
     }
     oss << "  ]\r\n}\r\n";
-    WriteFileUtf8(GetStateFilePath(), oss.str());
+    return oss.str();
+}
+
+static SavedState LoadSavedState() {
+    fs::path p = GetStateFilePath();
+    if (!fs::exists(p)) return SavedState{};
+    return ParseSavedStateJson(ReadFileUtf8(p));
+}
+
+static void SaveAppState(const SavedState& newState) {
+    SavedState existing = LoadSavedState();
+    WriteFileUtf8(GetStateFilePath(), SerializeSavedStateJson(newState, existing));
 }
 
 // ============================================================================
@@ -1812,232 +2122,6 @@ static fs::path GetUpdateConfigPathForRead() {
     return primary;
 }
 
-static void AppendUtf8Codepoint(std::string& out, uint32_t cp) {
-    if (cp <= 0x7F) {
-        out += static_cast<char>(cp);
-    } else if (cp <= 0x7FF) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp <= 0xFFFF) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp <= 0x10FFFF) {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-}
-
-struct JsonValue {
-    enum class Type { Null, Bool, Number, String, Array, Object };
-    Type type = Type::Null;
-    bool boolVal = false;
-    int64_t intVal = 0;
-    double numVal = 0.0;
-    std::string strVal;
-    std::vector<JsonValue> arrVal;
-    std::map<std::string, JsonValue> objVal;
-
-    bool IsNull() const { return type == Type::Null; }
-    bool IsBool() const { return type == Type::Bool; }
-    bool IsNumber() const { return type == Type::Number; }
-    bool IsString() const { return type == Type::String; }
-    bool IsArray() const { return type == Type::Array; }
-    bool IsObject() const { return type == Type::Object; }
-
-    const JsonValue& Get(const std::string& key) const {
-        static const JsonValue kNull;
-        if (type != Type::Object) return kNull;
-        auto it = objVal.find(key);
-        return it != objVal.end() ? it->second : kNull;
-    }
-
-    std::string AsString(const std::string& def = "") const {
-        return type == Type::String ? strVal : def;
-    }
-
-    int64_t AsInt64(int64_t def = 0) const {
-        return type == Type::Number ? intVal : def;
-    }
-
-    bool AsBool(bool def = false) const {
-        return type == Type::Bool ? boolVal : def;
-    }
-};
-
-class JsonParser {
-    const std::string& s;
-    size_t pos = 0;
-    int depth = 0;
-
-    void SkipWs() {
-        while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) pos++;
-    }
-
-    bool ParseHex4(uint32_t& out) {
-        if (pos + 4 > s.size()) return false;
-        out = 0;
-        for (int i = 0; i < 4; ++i) {
-            char c = s[pos++];
-            out <<= 4;
-            if (c >= '0' && c <= '9') out |= (uint32_t)(c - '0');
-            else if (c >= 'a' && c <= 'f') out |= (uint32_t)(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') out |= (uint32_t)(c - 'A' + 10);
-            else return false;
-        }
-        return true;
-    }
-
-    bool ParseString(std::string& out) {
-        if (pos >= s.size() || s[pos] != '\"') return false;
-        pos++;
-        out.clear();
-        while (pos < s.size()) {
-            char c = s[pos++];
-            if (c == '\"') return true;
-            if (c == '\\') {
-                if (pos >= s.size()) return false;
-                char esc = s[pos++];
-                switch (esc) {
-                    case '\"': out += '\"'; break;
-                    case '\\': out += '\\'; break;
-                    case '/':  out += '/'; break;
-                    case 'b':  out += '\b'; break;
-                    case 'f':  out += '\f'; break;
-                    case 'n':  out += '\n'; break;
-                    case 'r':  out += '\r'; break;
-                    case 't':  out += '\t'; break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        if (!ParseHex4(cp)) return false;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
-                            size_t saved = pos;
-                            pos += 2;
-                            uint32_t low = 0;
-                            if (ParseHex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-                            } else {
-                                pos = saved;
-                            }
-                        }
-                        AppendUtf8Codepoint(out, cp);
-                        break;
-                    }
-                    default: out += esc; break;
-                }
-            } else {
-                out += c;
-            }
-        }
-        return false;
-    }
-
-    bool ParseNumber(JsonValue& out) {
-        size_t start = pos;
-        if (pos < s.size() && s[pos] == '-') pos++;
-        if (pos >= s.size() || !std::isdigit((unsigned char)s[pos])) return false;
-        while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
-        bool isFloat = false;
-        if (pos < s.size() && s[pos] == '.') {
-            isFloat = true;
-            pos++;
-            while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
-        }
-        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
-            isFloat = true;
-            pos++;
-            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) pos++;
-            while (pos < s.size() && std::isdigit((unsigned char)s[pos])) pos++;
-        }
-        std::string token = s.substr(start, pos - start);
-        out.type = JsonValue::Type::Number;
-        try {
-            out.numVal = std::stod(token);
-            out.intVal = isFloat ? static_cast<int64_t>(out.numVal) : std::stoll(token);
-        } catch (...) {
-            return false;
-        }
-        return true;
-    }
-
-    bool ParseArray(JsonValue& out) {
-        if (pos >= s.size() || s[pos] != '[') return false;
-        pos++;
-        out.type = JsonValue::Type::Array;
-        SkipWs();
-        if (pos < s.size() && s[pos] == ']') { pos++; return true; }
-        while (pos < s.size()) {
-            JsonValue elem;
-            if (!ParseValue(elem)) return false;
-            out.arrVal.push_back(std::move(elem));
-            SkipWs();
-            if (pos < s.size() && s[pos] == ',') { pos++; continue; }
-            if (pos < s.size() && s[pos] == ']') { pos++; return true; }
-            return false;
-        }
-        return false;
-    }
-
-    bool ParseObject(JsonValue& out) {
-        if (pos >= s.size() || s[pos] != '{') return false;
-        pos++;
-        out.type = JsonValue::Type::Object;
-        SkipWs();
-        if (pos < s.size() && s[pos] == '}') { pos++; return true; }
-        while (pos < s.size()) {
-            SkipWs();
-            std::string key;
-            if (!ParseString(key)) return false;
-            SkipWs();
-            if (pos >= s.size() || s[pos] != ':') return false;
-            pos++;
-            JsonValue val;
-            if (!ParseValue(val)) return false;
-            out.objVal[std::move(key)] = std::move(val);
-            SkipWs();
-            if (pos < s.size() && s[pos] == ',') { pos++; continue; }
-            if (pos < s.size() && s[pos] == '}') { pos++; return true; }
-            return false;
-        }
-        return false;
-    }
-
-public:
-    explicit JsonParser(const std::string& input) : s(input) {}
-
-    bool ParseValue(JsonValue& out) {
-        if (++depth > 64) return false;
-        SkipWs();
-        bool ok = false;
-        if (pos < s.size()) {
-            char c = s[pos];
-            if (c == '{') ok = ParseObject(out);
-            else if (c == '[') ok = ParseArray(out);
-            else if (c == '\"') {
-                out.type = JsonValue::Type::String;
-                ok = ParseString(out.strVal);
-            } else if (c == '-' || std::isdigit((unsigned char)c)) {
-                ok = ParseNumber(out);
-            } else if (s.compare(pos, 4, "true") == 0) {
-                pos += 4; out.type = JsonValue::Type::Bool; out.boolVal = true; ok = true;
-            } else if (s.compare(pos, 5, "false") == 0) {
-                pos += 5; out.type = JsonValue::Type::Bool; out.boolVal = false; ok = true;
-            } else if (s.compare(pos, 4, "null") == 0) {
-                pos += 4; out.type = JsonValue::Type::Null; ok = true;
-            }
-        }
-        depth--;
-        return ok;
-    }
-};
-
-static bool ParseJson(const std::string& input, JsonValue& out) {
-    JsonParser parser(input);
-    return parser.ParseValue(out);
-}
-
 static std::string NormalizeVersionTag(const std::string& raw) {
     std::string s = Trim(raw);
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
@@ -2095,11 +2179,109 @@ static int CompareSemVer(const std::string& aStr, const std::string& bStr) {
     return 0;
 }
 
+struct GitHubProxyNode {
+    std::string id;
+    std::string label;
+    std::string baseUrl;
+};
+
+struct ProxySpeedResult {
+    std::string id;
+    std::string label;
+    bool ok = false;
+    int elapsedMs = 0;
+    int status = 0;
+    std::string error;
+};
+
+static const char* kProxyProbeTargetUrl =
+    "https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-domain.yaml";
+
+static const std::vector<GitHubProxyNode> kGitHubProxies = {
+    {"tvv.tw",                "tvv.tw",                "https://tvv.tw"},
+    {"ghproxy.imciel.com",    "ghproxy.imciel.com",    "https://ghproxy.imciel.com"},
+    {"fastgit.cc",            "fastgit.cc",            "https://fastgit.cc"},
+    {"cdn.akaere.online",     "cdn.akaere.online",     "https://cdn.akaere.online"},
+    {"gh-proxy.com",          "gh-proxy.com",          "https://gh-proxy.com"},
+    {"ghfile.geekertao.top",  "ghfile.geekertao.top",  "https://ghfile.geekertao.top"},
+    {"gh.monlor.com",         "gh.monlor.com",         "https://gh.monlor.com"},
+    {"ghfast.top",            "ghfast.top",            "https://ghfast.top"},
+    {"gh.noki.icu",           "gh.noki.icu",           "https://gh.noki.icu"},
+    {"ghp.keleyaa.com",       "ghp.keleyaa.com",       "https://ghp.keleyaa.com"},
+    {"gh.dpik.top",           "gh.dpik.top",           "https://gh.dpik.top"},
+    {"ghproxy.monkeyray.net", "ghproxy.monkeyray.net", "https://ghproxy.monkeyray.net"},
+    {"github.chenc.dev",      "github.chenc.dev",      "https://github.chenc.dev"},
+    {"ghproxy.cc",            "ghproxy.cc",            "https://ghproxy.cc"},
+    {"gh.llkk.cc",            "gh.llkk.cc",            "https://gh.llkk.cc"},
+    {"direct",                "GitHub 直连",            ""}
+};
+
 struct UpdateConfig {
     bool autoCheck = true;
     std::string ignoredVersion;
     std::string lastChecked;
+    std::string proxyMode = "auto"; // auto | manual | custom | direct
+    std::string proxyId;
+    std::string customProxyUrl;
+    std::string lastFastProxyId;
 };
+
+static std::string NormalizeProxyBaseUrl(const std::string& raw) {
+    std::string s = Trim(raw);
+    if (s.empty()) return "";
+    for (unsigned char c : s) {
+        if (c <= 0x20 || c == '\"' || c == '\'' || c == '<' || c == '>' || c == '@') return "";
+    }
+    std::string low = ToLowerAscii(s);
+    if (low.find("://") == std::string::npos) {
+        s = "https://" + s;
+        low = "https://" + low;
+    }
+    bool isHttps = (low.rfind("https://", 0) == 0);
+    bool isHttp  = (low.rfind("http://", 0) == 0);
+    if (!isHttps && !isHttp) return "";
+    std::string rest = s.substr(isHttps ? 8 : 7);
+    size_t slash = rest.find('/');
+    std::string authority = (slash == std::string::npos) ? rest : rest.substr(0, slash);
+    std::string hostOnly = ToLowerAscii(authority);
+    size_t colon = hostOnly.find(':');
+    if (colon != std::string::npos) hostOnly = hostOnly.substr(0, colon);
+    if (hostOnly.empty() || hostOnly.find('.') == std::string::npos) {
+        if (hostOnly != "localhost") return "";
+    }
+    bool isLoopback = (hostOnly == "127.0.0.1" || hostOnly == "localhost");
+    if (!isHttps && !isLoopback) return "";
+    while (!s.empty() && s.back() == '/') s.pop_back();
+    return s;
+}
+
+static bool IsDirectGitHubHost(const std::string& hostLower) {
+    return hostLower == "api.github.com" || hostLower == "github.com" ||
+           hostLower == "raw.githubusercontent.com" ||
+           (hostLower.size() > 11 && hostLower.compare(hostLower.size() - 11, 11, ".github.com") == 0) ||
+           (hostLower.size() > 22 && hostLower.compare(hostLower.size() - 22, 22, ".githubusercontent.com") == 0);
+}
+
+static std::string ApplyGitHubProxyUrl(const std::string& originalUrl, const std::string& proxyBase) {
+    std::string normBase = NormalizeProxyBaseUrl(proxyBase);
+    if (normBase.empty()) return originalUrl;
+    if (originalUrl.rfind("https://github.com/", 0) == 0 ||
+        originalUrl.rfind("https://raw.githubusercontent.com/", 0) == 0 ||
+        originalUrl.rfind("https://api.github.com/", 0) == 0 ||
+        originalUrl.rfind("https://objects.githubusercontent.com/", 0) == 0 ||
+        originalUrl.rfind("https://release-assets.githubusercontent.com/", 0) == 0) {
+        return normBase + "/" + originalUrl;
+    }
+    return originalUrl;
+}
+
+static GitHubProxyNode FindGitHubProxyById(const std::string& id) {
+    std::string low = ToLowerAscii(Trim(id));
+    for (const auto& p : kGitHubProxies) {
+        if (ToLowerAscii(p.id) == low) return p;
+    }
+    return kGitHubProxies.back(); // direct
+}
 
 static UpdateConfig LoadUpdateConfig() {
     UpdateConfig cfg;
@@ -2110,6 +2292,11 @@ static UpdateConfig LoadUpdateConfig() {
     cfg.autoCheck = root.Get("autoCheck").AsBool(true);
     cfg.ignoredVersion = root.Get("ignoredVersion").AsString("");
     cfg.lastChecked = root.Get("lastChecked").AsString("");
+    std::string pm = ToLowerAscii(Trim(root.Get("proxyMode").AsString("auto")));
+    if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
+    cfg.proxyId = root.Get("proxyId").AsString("");
+    cfg.customProxyUrl = NormalizeProxyBaseUrl(root.Get("customProxyUrl").AsString(""));
+    cfg.lastFastProxyId = root.Get("lastFastProxyId").AsString("");
     return cfg;
 }
 
@@ -2118,7 +2305,11 @@ static void SaveUpdateConfig(const UpdateConfig& cfg) {
     oss << "{\r\n"
         << "  \"autoCheck\": " << (cfg.autoCheck ? "true" : "false") << ",\r\n"
         << "  \"ignoredVersion\": \"" << JsonEscape(cfg.ignoredVersion) << "\",\r\n"
-        << "  \"lastChecked\": \"" << JsonEscape(cfg.lastChecked) << "\"\r\n"
+        << "  \"lastChecked\": \"" << JsonEscape(cfg.lastChecked) << "\",\r\n"
+        << "  \"proxyMode\": \"" << JsonEscape(cfg.proxyMode.empty() ? "auto" : cfg.proxyMode) << "\",\r\n"
+        << "  \"proxyId\": \"" << JsonEscape(cfg.proxyId) << "\",\r\n"
+        << "  \"customProxyUrl\": \"" << JsonEscape(cfg.customProxyUrl) << "\",\r\n"
+        << "  \"lastFastProxyId\": \"" << JsonEscape(cfg.lastFastProxyId) << "\"\r\n"
         << "}\r\n";
     std::string content = oss.str();
     if (!WriteFileUtf8(GetStateDir() / L"update-config.json", content)) {
@@ -2162,6 +2353,8 @@ struct UpdateStateSnapshot {
     int64_t downloadedBytes = 0;
     int64_t totalBytes = 0;
     int64_t speedBps = 0;
+    std::string proxyId;
+    std::string proxyLabel;
     std::string message;
     UpdateConfig config;
 };
@@ -2441,6 +2634,33 @@ static bool CrackUrlUtf8(const std::string& urlUtf8, ParsedUrl& out) {
     return !out.host.empty();
 }
 
+static bool IsAllowedGitHubProxyWrappedUrl(const ParsedUrl& u) {
+    std::string host = ToLowerAscii(WideToUtf8(u.host));
+    std::string pathUtf8 = WideToUtf8(u.path);
+    size_t innerPos = pathUtf8.find("https://");
+    if (innerPos == std::string::npos) return false;
+    ParsedUrl inner;
+    if (!CrackUrlUtf8(pathUtf8.substr(innerPos), inner) || !inner.isHttps) return false;
+    if (!IsDirectGitHubHost(ToLowerAscii(WideToUtf8(inner.host)))) return false;
+
+    for (const auto& p : kGitHubProxies) {
+        if (p.baseUrl.empty()) continue;
+        ParsedUrl pu;
+        if (CrackUrlUtf8(p.baseUrl, pu) && u.isHttps && ToLowerAscii(WideToUtf8(pu.host)) == host) {
+            return true;
+        }
+    }
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (!cfg.customProxyUrl.empty()) {
+        ParsedUrl cu;
+        if (CrackUrlUtf8(cfg.customProxyUrl, cu) && u.isHttps == cu.isHttps &&
+            ToLowerAscii(WideToUtf8(cu.host)) == host) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool IsAllowedUpdateUrl(const std::string& url) {
     ParsedUrl u;
     if (!CrackUrlUtf8(url, u)) return false;
@@ -2453,12 +2673,8 @@ static bool IsAllowedUpdateUrl(const std::string& url) {
             return true;
         }
     }
-    if (!u.isHttps) return false;
-    if (host == "api.github.com" || host == "github.com" ||
-        EndsWithNoCase(host, ".github.com") || EndsWithNoCase(host, ".githubusercontent.com")) {
-        return true;
-    }
-    return false;
+    if (u.isHttps && IsDirectGitHubHost(host)) return true;
+    return IsAllowedGitHubProxyWrappedUrl(u);
 }
 
 class WinHttpHandle {
@@ -2473,14 +2689,16 @@ public:
     explicit operator bool() const { return h != nullptr; }
 };
 
-static HINTERNET OpenUpdateSession() {
+static HINTERNET OpenUpdateSession(int timeoutMs = 15000) {
     std::wstring ua = L"Adobe-Tools/" + Utf8ToWide(kAppVersion);
     HINTERNET hSess = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSess) {
         hSess = WinHttpOpen(ua.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     }
     if (hSess) {
-        WinHttpSetTimeouts(hSess, 8000, 10000, 15000, 30000);
+        int connMs = std::max(1500, std::min(timeoutMs, 10000));
+        int recvMs = std::max(2000, timeoutMs);
+        WinHttpSetTimeouts(hSess, connMs, connMs, recvMs, recvMs);
         DWORD tlsFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
 #ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
         DWORD tls13 = tlsFlags | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
@@ -2497,14 +2715,16 @@ static HINTERNET OpenUpdateSession() {
 static bool IsAllowedCloudBlocklistUrl(const std::string& url) {
     ParsedUrl u;
     if (!CrackUrlUtf8(url, u)) return false;
-    if (!u.isHttps) return false;
-    std::string host = ToLowerAscii(WideToUtf8(u.host));
-    return host == "a.dove.isdumb.one" || host == "raw.githubusercontent.com";
+    if (u.isHttps) {
+        std::string host = ToLowerAscii(WideToUtf8(u.host));
+        if (host == "a.dove.isdumb.one" || host == "raw.githubusercontent.com") return true;
+    }
+    return IsAllowedGitHubProxyWrappedUrl(u);
 }
 
 static bool WinHttpGetString(const std::string& url, const std::wstring& extraHeaders,
                              DWORD& outStatusCode, std::string& outBody, std::string& errOut,
-                             bool allowCloudBlocklist = false) {
+                             bool allowCloudBlocklist = false, int timeoutMs = 15000) {
     outStatusCode = 0;
     outBody.clear();
     if (!(IsAllowedUpdateUrl(url) || (allowCloudBlocklist && IsAllowedCloudBlocklistUrl(url)))) {
@@ -2516,7 +2736,7 @@ static bool WinHttpGetString(const std::string& url, const std::wstring& extraHe
         errOut = "更新地址格式无效";
         return false;
     }
-    WinHttpHandle hSess(OpenUpdateSession());
+    WinHttpHandle hSess(OpenUpdateSession(timeoutMs));
     if (!hSess) {
         errOut = "无法初始化 WinHTTP 网络会话";
         return false;
@@ -2692,6 +2912,166 @@ static bool WinHttpDownloadToFile(
     return true;
 }
 
+static ProxySpeedResult WinHttpProbeProxy(const GitHubProxyNode& node, int timeoutMs) {
+    ProxySpeedResult r;
+    r.id = node.id;
+    r.label = node.label;
+    std::string probeUrl = ApplyGitHubProxyUrl(kProxyProbeTargetUrl, node.baseUrl);
+    auto t0 = std::chrono::steady_clock::now();
+    DWORD sc = 0;
+    std::string body, err;
+    bool ok = WinHttpGetString(probeUrl, L"", sc, body, err, false, timeoutMs);
+    auto t1 = std::chrono::steady_clock::now();
+    r.elapsedMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    r.status = (int)sc;
+    if (ok && sc >= 200 && sc < 300 && body.find("payload:") != std::string::npos) {
+        r.ok = true;
+    } else {
+        r.ok = false;
+        if (!ok) r.error = "超时/不可达";
+        else if (sc < 200 || sc >= 300) r.error = "HTTP " + std::to_string(sc);
+        else r.error = "返回异常内容";
+    }
+    return r;
+}
+
+static std::vector<ProxySpeedResult> SpeedTestGitHubProxiesSync(bool saveFast, std::string* outFastestId = nullptr) {
+    std::vector<GitHubProxyNode> list = kGitHubProxies;
+    UpdateConfig cfg = LoadUpdateConfig();
+    if (!cfg.customProxyUrl.empty()) {
+        ParsedUrl cu;
+        std::string customLabel = cfg.customProxyUrl;
+        if (CrackUrlUtf8(cfg.customProxyUrl, cu)) customLabel = WideToUtf8(cu.host);
+        list.insert(list.begin(), {"custom", "自定义 · " + customLabel, cfg.customProxyUrl});
+    }
+
+    std::vector<ProxySpeedResult> results(list.size());
+    std::atomic<size_t> cursor{0};
+    size_t workersCount = std::min<size_t>(8, list.size());
+    std::vector<std::thread> workers;
+    workers.reserve(workersCount);
+    for (size_t w = 0; w < workersCount; ++w) {
+        workers.emplace_back([&]() {
+            while (true) {
+                size_t idx = cursor.fetch_add(1);
+                if (idx >= list.size()) break;
+                int tmo = (list[idx].id == "direct") ? 4500 : 3200;
+                results[idx] = WinHttpProbeProxy(list[idx], tmo);
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+
+    std::sort(results.begin(), results.end(), [](const ProxySpeedResult& a, const ProxySpeedResult& b) {
+        if (a.ok != b.ok) return a.ok;
+        if (a.ok && b.ok) return a.elapsedMs < b.elapsedMs;
+        return a.elapsedMs < b.elapsedMs;
+    });
+
+    std::string fastestId;
+    for (const auto& r : results) {
+        if (r.ok) {
+            fastestId = r.id;
+            break;
+        }
+    }
+    if (outFastestId) *outFastestId = fastestId;
+    if (saveFast && !fastestId.empty() && fastestId != "custom") {
+        cfg.lastFastProxyId = fastestId;
+        SaveUpdateConfig(cfg);
+    }
+    return results;
+}
+
+static std::vector<GitHubProxyNode> ResolveUpdateProxyChain(const UpdateConfig& cfg, bool allowAutoProbe) {
+    std::vector<GitHubProxyNode> chain;
+    std::set<std::string> seen;
+    auto pushNode = [&](const GitHubProxyNode& n) {
+        std::string key = ToLowerAscii(n.id);
+        if (seen.insert(key).second) chain.push_back(n);
+    };
+
+    if (cfg.proxyMode == "direct") {
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+    if (cfg.proxyMode == "custom" && !cfg.customProxyUrl.empty()) {
+        ParsedUrl cu;
+        std::string label = cfg.customProxyUrl;
+        if (CrackUrlUtf8(cfg.customProxyUrl, cu)) label = WideToUtf8(cu.host);
+        pushNode({"custom", label, cfg.customProxyUrl});
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+    if (cfg.proxyMode == "manual" && !cfg.proxyId.empty()) {
+        pushNode(FindGitHubProxyById(cfg.proxyId));
+        pushNode(FindGitHubProxyById("direct"));
+        return chain;
+    }
+
+    // Auto mode: prefer cached fastest node, or quick benchmark on demand, then reliable fallbacks + direct
+    if (!cfg.lastFastProxyId.empty()) {
+        pushNode(FindGitHubProxyById(cfg.lastFastProxyId));
+    } else if (allowAutoProbe) {
+        auto tested = SpeedTestGitHubProxiesSync(true);
+        int added = 0;
+        for (const auto& r : tested) {
+            if (r.ok && r.id != "custom") {
+                pushNode(FindGitHubProxyById(r.id));
+                if (++added >= 3) break;
+            }
+        }
+    }
+    for (size_t i = 0; i < std::min<size_t>(4, kGitHubProxies.size()); ++i) {
+        pushNode(kGitHubProxies[i]);
+    }
+    pushNode(FindGitHubProxyById("direct"));
+    return chain;
+}
+
+static GitHubProxyNode GetPrimaryDisplayProxy(const UpdateConfig& cfg) {
+    if (cfg.proxyMode == "direct") return FindGitHubProxyById("direct");
+    if (cfg.proxyMode == "custom" && !cfg.customProxyUrl.empty()) {
+        ParsedUrl cu;
+        std::string label = cfg.customProxyUrl;
+        if (CrackUrlUtf8(cfg.customProxyUrl, cu)) label = WideToUtf8(cu.host);
+        return {"custom", label, cfg.customProxyUrl};
+    }
+    if (cfg.proxyMode == "manual" && !cfg.proxyId.empty()) return FindGitHubProxyById(cfg.proxyId);
+    if (!cfg.lastFastProxyId.empty()) return FindGitHubProxyById(cfg.lastFastProxyId);
+    return kGitHubProxies[0];
+}
+
+static bool FetchLatestReleaseViaProxyFallback(const UpdateConfig& cfg, UpdateReleaseInfo& outRel, GitHubProxyNode& usedProxy) {
+    std::string latestPage = std::string("https://github.com/") + kGitHubRepo + "/releases/latest";
+    auto chain = ResolveUpdateProxyChain(cfg, false);
+    std::regex tagRe("/releases/tag/(v[0-9]+\\.[0-9]+\\.[0-9]+[^\"'<>\\s?#]*)", std::regex::icase);
+    for (const auto& proxy : chain) {
+        if (proxy.baseUrl.empty()) continue;
+        DWORD sc = 0;
+        std::string body, err;
+        std::string reqUrl = ApplyGitHubProxyUrl(latestPage, proxy.baseUrl);
+        if (!WinHttpGetString(reqUrl, L"", sc, body, err, false, 6500)) continue;
+        if (sc < 200 || sc >= 300 || body.empty()) continue;
+        std::smatch m;
+        if (std::regex_search(body, m, tagRe)) {
+            std::string tag = m[1].str();
+            outRel = UpdateReleaseInfo{};
+            outRel.tagName = tag;
+            outRel.version = NormalizeVersionTag(tag);
+            outRel.releaseName = "Adobe Tools " + tag;
+            outRel.releaseUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/tag/" + tag;
+            outRel.assetName = "Adobe.Tools.exe";
+            outRel.assetSize = 0;
+            outRel.assetUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/download/" + tag + "/Adobe.Tools.exe";
+            outRel.checksumAssetUrl = std::string("https://github.com/") + kGitHubRepo + "/releases/download/" + tag + "/SHA256SUMS.txt";
+            usedProxy = proxy;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool CheckForUpdatesSync(bool silent, UpdateStateSnapshot& snap, UpdateReleaseInfo& outRel) {
     UpdateConfig cfg = LoadUpdateConfig();
     snap = UpdateStateSnapshot{};
@@ -2699,43 +3079,60 @@ static bool CheckForUpdatesSync(bool silent, UpdateStateSnapshot& snap, UpdateRe
     snap.currentVersion = kAppVersion;
     snap.config = cfg;
     snap.releaseUrl = kDefaultReleasesPageUrl;
+    GitHubProxyNode primaryProxy = GetPrimaryDisplayProxy(cfg);
+    snap.proxyId = primaryProxy.id;
+    snap.proxyLabel = primaryProxy.label;
 
     std::string apiUrl = g_updateFeedOverride.empty() ? std::string(kDefaultUpdateApiUrl) : g_updateFeedOverride;
     DWORD statusCode = 0;
     std::string body, err;
     std::wstring hdrs = L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
 
-    if (!WinHttpGetString(apiUrl, hdrs, statusCode, body, err)) {
-        snap.state = "error";
-        snap.message = err;
-        return false;
-    }
-
-    cfg.lastChecked = CurrentTimeIso();
-    SaveUpdateConfig(cfg);
-    snap.config = cfg;
-
-    if (statusCode == 404) {
-        snap.state = "no_release";
-        snap.latestVersion = kAppVersion;
-        snap.message = std::string("当前版本 v") + kAppVersion;
-        return true;
-    }
-    if (statusCode == 403 || statusCode == 429) {
-        snap.state = "error";
-        snap.message = "GitHub API 请求频率受限，请稍后再试或直接前往 Releases 页面查看";
-        return false;
-    }
-    if (statusCode < 200 || statusCode >= 300) {
-        snap.state = "error";
-        snap.message = "检查更新失败（HTTP " + std::to_string(statusCode) + "）";
-        return false;
-    }
-
     UpdateReleaseInfo rel;
-    if (!ParseGitHubReleaseJson(body, rel, err)) {
+    bool gotRelease = false;
+    bool directOk = WinHttpGetString(apiUrl, hdrs, statusCode, body, err, false, 9000);
+    if (directOk) {
+        cfg.lastChecked = CurrentTimeIso();
+        SaveUpdateConfig(cfg);
+        snap.config = cfg;
+        if (statusCode == 404) {
+            snap.state = "no_release";
+            snap.latestVersion = kAppVersion;
+            snap.message = std::string("当前版本 v") + kAppVersion;
+            return true;
+        }
+        if (statusCode >= 200 && statusCode < 300) {
+            if (ParseGitHubReleaseJson(body, rel, err)) {
+                gotRelease = true;
+            }
+        }
+    }
+
+    // Fallback via GitHub acceleration proxy if direct api.github.com failed or was rate-limited
+    if (!gotRelease && g_updateFeedOverride.empty() && cfg.proxyMode != "direct") {
+        GitHubProxyNode usedProxy;
+        if (FetchLatestReleaseViaProxyFallback(cfg, rel, usedProxy)) {
+            gotRelease = true;
+            snap.proxyId = usedProxy.id;
+            snap.proxyLabel = usedProxy.label;
+            cfg.lastChecked = CurrentTimeIso();
+            if (cfg.proxyMode == "auto" && usedProxy.id != "custom" && usedProxy.id != "direct") {
+                cfg.lastFastProxyId = usedProxy.id;
+            }
+            SaveUpdateConfig(cfg);
+            snap.config = cfg;
+        }
+    }
+
+    if (!gotRelease) {
         snap.state = "error";
-        snap.message = err;
+        if (directOk && (statusCode == 403 || statusCode == 429)) {
+            snap.message = "GitHub API 请求频率受限，可点击「测速」切换加速镜像或直接前往 Releases 页面";
+        } else if (directOk && (statusCode < 200 || statusCode >= 300)) {
+            snap.message = "检查更新失败（HTTP " + std::to_string(statusCode) + "）";
+        } else {
+            snap.message = err.empty() ? "检查更新失败，请点击「测速」切换 GitHub 加速代理重试" : err;
+        }
         return false;
     }
 
@@ -2958,7 +3355,30 @@ static const std::vector<std::string> kMihomoDefaultProcessesMac = {
     "AdobeCRDaemon"
 };
 
-static std::vector<std::string> MergeMihomoDomains(const std::vector<std::string>& domains, bool includeExtra) {
+static bool IsAiPluginAllowedMihomoProc(const std::string& fname) {
+    std::string low = ToLowerAscii(Trim(fname));
+    static const char* kAllowed[] = {
+        "photoshop.exe", "illustrator.exe", "afterfx.exe", "adobe premiere pro.exe",
+        "acrobat.exe", "indesign.exe", "lightroom.exe", "lightroomclassic.exe",
+        "audition.exe", "adobe media encoder.exe", "animate.exe", "bridge.exe",
+        "cephtmlengine.exe", "dynamiclinkmanager.exe", "dynamiclinkmediaserver.exe"
+    };
+    for (const char* p : kAllowed) {
+        if (low == p) return true;
+    }
+    return false;
+}
+
+static std::vector<std::string> GetActiveMihomoDomainSuffixes(bool aiPluginMode) {
+    std::vector<std::string> out;
+    for (const auto& s : kMihomoDomainSuffixes) {
+        if (aiPluginMode && (s == "adobe.io" || s == "adobelogin.com")) continue;
+        out.push_back(s);
+    }
+    return out;
+}
+
+static std::vector<std::string> MergeMihomoDomains(const std::vector<std::string>& domains, bool includeExtra, bool aiPluginMode = false) {
     std::set<std::string> uniq;
     for (const auto& d : domains) {
         std::string t = ToLowerAscii(Trim(d));
@@ -2969,10 +3389,16 @@ static std::vector<std::string> MergeMihomoDomains(const std::vector<std::string
             uniq.insert(ToLowerAscii(Trim(d)));
         }
     }
-    for (const auto& s : kMihomoDomainSuffixes) {
+    for (const auto& s : GetActiveMihomoDomainSuffixes(aiPluginMode)) {
         uniq.insert(ToLowerAscii(Trim(s)));
     }
-    return std::vector<std::string>(uniq.begin(), uniq.end());
+    std::vector<std::string> res;
+    res.reserve(uniq.size());
+    for (const auto& d : uniq) {
+        if (aiPluginMode && IsAiPluginPreservedDomain(d)) continue;
+        res.push_back(d);
+    }
+    return res;
 }
 
 static bool IsSafeMihomoProcessName(const std::string& fname) {
@@ -3004,13 +3430,14 @@ static bool IsSafeMihomoProcessName(const std::string& fname) {
     return false;
 }
 
-static std::vector<std::string> MergeMihomoProcessNames(const std::vector<std::string>& exePaths, bool includeMac) {
+static std::vector<std::string> MergeMihomoProcessNames(const std::vector<std::string>& exePaths, bool includeMac, bool aiPluginMode = false) {
     std::vector<std::string> out;
     std::set<std::string> seenLower;
     auto pushUnique = [&](const std::string& name) {
         std::string t = Trim(name);
         if (t.empty()) return;
         std::string low = ToLowerAscii(t);
+        if (aiPluginMode && IsAiPluginAllowedMihomoProc(low)) return;
         if (seenLower.insert(low).second) {
             out.push_back(t);
         }
@@ -3026,18 +3453,20 @@ static std::vector<std::string> MergeMihomoProcessNames(const std::vector<std::s
     return out;
 }
 
-static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& domains, const std::vector<std::string>& exePaths) {
-    auto mergedDomains = MergeMihomoDomains(domains, true);
-    auto winProcs = MergeMihomoProcessNames(exePaths, false);
+static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& domains, const std::vector<std::string>& exePaths, bool aiPluginMode = false) {
+    auto activeSuffixes = GetActiveMihomoDomainSuffixes(aiPluginMode);
+    auto mergedDomains = MergeMihomoDomains(domains, true, aiPluginMode);
+    auto winProcs = MergeMihomoProcessNames(exePaths, false, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式：已放行主程序与登录根域）" : "（彻底断网模式）";
 
     std::ostringstream oss;
-    oss << "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 (behavior: classical)\r\n"
+    oss << "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 " << modeNote << " (behavior: classical)\r\n"
         << "# 仓库地址: https://github.com/Rita6333/Adobe-Tools\r\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.yaml\r\n"
         << "# 建议动作: REJECT 或 REJECT-DROP（配合 dns.use-system-hosts: true 防止 TUN / Fake-IP / 系统代理侧漏）\r\n\r\n"
         << "payload:\r\n"
         << "  # ==================== 通配符域名后缀 ====================\r\n";
-    for (const auto& s : kMihomoDomainSuffixes) {
+    for (const auto& s : activeSuffixes) {
         oss << "  - 'DOMAIN-SUFFIX," << s << "'\r\n";
     }
     oss << "\r\n  # ==================== 高危关键词匹配 ====================\r\n";
@@ -3059,10 +3488,11 @@ static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& doma
     return oss.str();
 }
 
-static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains) {
-    auto mergedDomains = MergeMihomoDomains(domains, true);
+static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains, bool aiPluginMode = false) {
+    auto mergedDomains = MergeMihomoDomains(domains, true, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）";
     std::ostringstream oss;
-    oss << "# Adobe Tools - Mihomo / Clash.Meta 域名规则集 (behavior: domain)\r\n"
+    oss << "# Adobe Tools - Mihomo / Clash.Meta 域名规则集 " << modeNote << " (behavior: domain)\r\n"
         << "# 可用于 rule-providers (behavior: domain) 或 dns.fake-ip-filter\r\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-domain.yaml\r\n\r\n"
         << "payload:\r\n";
@@ -3072,16 +3502,18 @@ static std::string BuildMihomoDomainYaml(const std::vector<std::string>& domains
     return oss.str();
 }
 
-static std::string BuildMihomoClassicalList(const std::vector<std::string>& domains, const std::vector<std::string>& exePaths) {
-    auto mergedDomains = MergeMihomoDomains(domains, true);
-    auto winProcs = MergeMihomoProcessNames(exePaths, false);
+static std::string BuildMihomoClassicalList(const std::vector<std::string>& domains, const std::vector<std::string>& exePaths, bool aiPluginMode = false) {
+    auto activeSuffixes = GetActiveMihomoDomainSuffixes(aiPluginMode);
+    auto mergedDomains = MergeMihomoDomains(domains, true, aiPluginMode);
+    auto winProcs = MergeMihomoProcessNames(exePaths, false, aiPluginMode);
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）";
 
     std::ostringstream oss;
-    oss << "# Adobe Tools - 通用防侧漏规则列表 (behavior: classical, format: text)\r\n"
+    oss << "# Adobe Tools - 通用防侧漏规则列表 " << modeNote << " (behavior: classical, format: text)\r\n"
         << "# 适用: Mihomo (format: text) / Clash / Surge / Quantumult X\r\n"
         << "# 订阅链接: https://raw.githubusercontent.com/Rita6333/Adobe-Tools/main/rules/mihomo/adobe-block.list\r\n\r\n"
         << "# 通配符域名后缀\r\n";
-    for (const auto& s : kMihomoDomainSuffixes) {
+    for (const auto& s : activeSuffixes) {
         oss << "DOMAIN-SUFFIX," << s << "\r\n";
     }
     oss << "\r\n# 高危关键词匹配\r\n";
@@ -3103,12 +3535,12 @@ static std::string BuildMihomoClassicalList(const std::vector<std::string>& doma
     return oss.str();
 }
 
-static bool ExportMihomoRulesToDisk(const std::vector<std::string>& extraPaths, fs::path& outDir, std::string& errOut) {
+static bool ExportMihomoRulesToDisk(const std::vector<std::string>& extraPaths, fs::path& outDir, std::string& errOut, bool aiPluginMode = false) {
     auto domains = GetAdobeDomains();
     auto exes = FindAdobeExecutables(extraPaths);
-    std::string yamlClassical = BuildMihomoClassicalYaml(domains, exes);
-    std::string yamlDomain = BuildMihomoDomainYaml(domains);
-    std::string listClassical = BuildMihomoClassicalList(domains, exes);
+    std::string yamlClassical = BuildMihomoClassicalYaml(domains, exes, aiPluginMode);
+    std::string yamlDomain = BuildMihomoDomainYaml(domains, aiPluginMode);
+    std::string listClassical = BuildMihomoClassicalList(domains, exes, aiPluginMode);
 
     std::vector<fs::path> candidates = {
         GetAppDir() / L"rules\\mihomo",
@@ -3135,15 +3567,26 @@ static bool ExportMihomoRulesToDisk(const std::vector<std::string>& extraPaths, 
 static bool SyncCloudBlocklistSync(size_t& outCount, std::string& outSource, std::string& errOut) {
     outCount = 0;
     outSource.clear();
-    std::vector<std::pair<std::string, std::string>> sources = {
-        {"a.dove.isdumb.one", kCloudBlocklistPrimary},
-        {"GitHub (a-dove-is-dumb)", kCloudBlocklistMirror}
-    };
+    UpdateConfig cfg = LoadUpdateConfig();
+    std::vector<std::pair<std::string, std::string>> sources;
+    if (cfg.proxyMode != "direct") {
+        auto chain = ResolveUpdateProxyChain(cfg, false);
+        int proxyAdded = 0;
+        for (const auto& p : chain) {
+            if (!p.baseUrl.empty()) {
+                sources.push_back({"GitHub 加速 (" + p.label + ")", ApplyGitHubProxyUrl(kCloudBlocklistMirror, p.baseUrl)});
+                if (++proxyAdded >= 3) break;
+            }
+        }
+    }
+    sources.push_back({"a.dove.isdumb.one", kCloudBlocklistPrimary});
+    sources.push_back({"GitHub 直连 (a-dove-is-dumb)", kCloudBlocklistMirror});
+
     std::string lastErr = "无法连接云端防弹窗域名库";
     for (const auto& src : sources) {
         DWORD status = 0;
         std::string body, err;
-        if (WinHttpGetString(src.second, L"", status, body, err, true) && status >= 200 && status < 300 && !body.empty()) {
+        if (WinHttpGetString(src.second, L"", status, body, err, true, 12000) && status >= 200 && status < 300 && !body.empty()) {
             std::set<std::string> parsed;
             ParseCloudDomainsText(body, parsed);
             if (parsed.size() >= 10) {
@@ -3225,26 +3668,42 @@ static std::vector<ServiceOrTaskInfo> FindWindowsGenuineComponents() {
 }
 
 static void KillAdobeGenuineProcessesWindows() {
-    static const wchar_t* kProcs[] = {
-        L"AdobeGCClient.exe",
-        L"AGSService.exe",
-        L"AGMService.exe",
-        L"Adobe Genuine Helper.exe",
+    static const std::set<std::wstring> kTargets = {
+        L"adobegcclient.exe",
+        L"agsservice.exe",
+        L"agmservice.exe",
+        L"adobe genuine helper.exe",
         L"adobe_licensing_wf.exe",
         L"adobe_licensing_wf_helper.exe",
         L"adobe_licensing_helper.exe",
-        L"AdobeIPCBroker.exe",
-        L"CCXProcess.exe",
-        L"CoreSync.exe",
-        L"AdobeUpdateService.exe",
-        L"Creative Cloud.exe",
-        L"Creative Cloud Helper.exe",
-        L"Adobe Desktop Service.exe",
-        L"AdobeNotificationClient.exe"
+        L"adobeipcbroker.exe",
+        L"ccxprocess.exe",
+        L"coresync.exe",
+        L"adobeupdateservice.exe",
+        L"creative cloud.exe",
+        L"creative cloud helper.exe",
+        L"adobe desktop service.exe",
+        L"adobenotificationclient.exe"
     };
-    for (const wchar_t* proc : kProcs) {
-        RunHiddenCommand(std::wstring(L"taskkill.exe /F /IM \"") + proc + L"\"");
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return;
+    DWORD selfPid = GetCurrentProcessId();
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            if (pe.th32ProcessID == selfPid || pe.th32ProcessID == 0) continue;
+            std::wstring exeLow = ToLowerWide(pe.szExeFile);
+            if (kTargets.count(exeLow)) {
+                HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                if (hProc) {
+                    TerminateProcess(hProc, 1);
+                    CloseHandle(hProc);
+                }
+            }
+        } while (Process32NextW(hSnap, &pe));
     }
+    CloseHandle(hSnap);
 }
 
 static int DisableWindowsGenuineComponents(std::function<void(const std::string&, const std::string&, bool)> logFn) {
@@ -3427,9 +3886,51 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                     HostsHasBlock(packedBlock) && (std::count(packedBlock.begin(), packedBlock.end(), '\n') < 80);
     check(aiModeOk, "AI 插件兼容模式（放行主程序与插件引擎 + 紧凑 Hosts 打包）正常");
 
+    // Check 22: state.json TaskPath backslash unescape + repeated Apply state preservation + UTF-16LE hosts decode
+    SavedState stInit;
+    stInit.created = "2026-11-29 20:00:00";
+    stInit.exeCount = 12;
+    stInit.services.push_back({"AGSService", "Auto"});
+    stInit.tasks.push_back({"\\Adobe\\", "AdobeGCInvoker-1.0", "Ready"});
+    std::string stJson1 = SerializeSavedStateJson(stInit, SavedState{});
+    SavedState stParsed1 = ParseSavedStateJson(stJson1);
+    SavedState stSecondApply = stInit;
+    stSecondApply.services[0].second = "Disabled";
+    std::get<2>(stSecondApply.tasks[0]) = "Disabled";
+    std::string stJson2 = SerializeSavedStateJson(stSecondApply, stParsed1);
+    SavedState stParsed2 = ParseSavedStateJson(stJson2);
+    std::string utf16Sample("\xFF\xFE" "1\0" "2\0" "7\0.\0" "0\0.\0" "0\0.\0" "1\0 \0l\0o\0c\0a\0l\0h\0o\0s\0t\0", 40);
+    std::string decodedUtf16 = DecodeTextBytesToUtf8(utf16Sample);
+    bool stateRoundTripOk = (stParsed1.tasks.size() == 1) &&
+                            (std::get<0>(stParsed1.tasks[0]) == "\\Adobe\\") &&
+                            (stParsed2.tasks.size() == 1) &&
+                            (std::get<2>(stParsed2.tasks[0]) == "Ready") &&
+                            (stParsed2.services.size() == 1) &&
+                            (stParsed2.services[0].second == "Auto") &&
+                            (decodedUtf16 == "127.0.0.1 localhost");
+    check(stateRoundTripOk, "状态持久化（含反斜杠任务路径还原 + 重复应用保护 + UTF-16LE 解码）正常");
+
+    // Check 23: GitHub proxy URL builder / safety validator + AI-mode Mihomo export
+    std::string aiMihomo = BuildMihomoClassicalYaml({"activate.adobe.com", "adobe.io", "lcs-ulecs.adobe.io"},
+        {"C:\\Program Files\\Adobe\\Photoshop.exe", "C:\\Program Files\\Adobe\\CEPHtmlEngine.exe",
+         "C:\\Program Files (x86)\\Common Files\\Adobe\\AdobeGCClient\\AdobeGCClient.exe"}, true);
+    bool proxyAndAiMihomoOk =
+        (NormalizeProxyBaseUrl("gh-proxy.com/") == "https://gh-proxy.com") &&
+        NormalizeProxyBaseUrl("http://evil.example.com").empty() &&
+        NormalizeProxyBaseUrl("javascript:alert(1)").empty() &&
+        (ApplyGitHubProxyUrl("https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe.Tools.exe", "https://tvv.tw/") ==
+         "https://tvv.tw/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe.Tools.exe") &&
+        (ApplyGitHubProxyUrl("https://example.com/file.exe", "https://tvv.tw") == "https://example.com/file.exe") &&
+        (aiMihomo.find("DOMAIN-SUFFIX,adobe.io") == std::string::npos) &&
+        (aiMihomo.find("PROCESS-NAME,Photoshop.exe") == std::string::npos) &&
+        (aiMihomo.find("PROCESS-NAME,CEPHtmlEngine.exe") == std::string::npos) &&
+        (aiMihomo.find("PROCESS-NAME,AdobeGCClient.exe") != std::string::npos) &&
+        (aiMihomo.find("DOMAIN,lcs-ulecs.adobe.io") != std::string::npos);
+    check(proxyAndAiMihomoOk, "GitHub 加速代理校验与 AI 模式 Mihomo 规则导出正常");
+
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 21 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 23 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -3742,6 +4243,20 @@ static void SendProgressToUI(int percent, const std::string& text) {
     PostJsonToUI(oss.str());
 }
 
+static std::string SerializeProxiesCatalogJson() {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < kGitHubProxies.size(); ++i) {
+        const auto& p = kGitHubProxies[i];
+        oss << "{\"id\":\"" << JsonEscape(p.id)
+            << "\",\"label\":\"" << JsonEscape(p.label)
+            << "\",\"baseUrl\":\"" << JsonEscape(p.baseUrl) << "\"}"
+            << (i + 1 < kGitHubProxies.size() ? "," : "");
+    }
+    oss << "]";
+    return oss.str();
+}
+
 static std::string SerializeUpdateStateJson(const UpdateStateSnapshot& s) {
     std::ostringstream oss;
     oss << "{\"type\":\"updateState\",\"data\":{"
@@ -3761,10 +4276,17 @@ static std::string SerializeUpdateStateJson(const UpdateStateSnapshot& s) {
         << "\"downloadedBytes\":" << s.downloadedBytes << ","
         << "\"totalBytes\":" << s.totalBytes << ","
         << "\"speedBps\":" << s.speedBps << ","
+        << "\"proxyId\":\"" << JsonEscape(s.proxyId) << "\","
+        << "\"proxyLabel\":\"" << JsonEscape(s.proxyLabel) << "\","
         << "\"message\":\"" << JsonEscape(s.message) << "\","
         << "\"autoCheck\":" << (s.config.autoCheck ? "true" : "false") << ","
         << "\"ignoredVersion\":\"" << JsonEscape(s.config.ignoredVersion) << "\","
-        << "\"lastChecked\":\"" << JsonEscape(s.config.lastChecked) << "\""
+        << "\"lastChecked\":\"" << JsonEscape(s.config.lastChecked) << "\","
+        << "\"proxyMode\":\"" << JsonEscape(s.config.proxyMode) << "\","
+        << "\"selectedProxyId\":\"" << JsonEscape(s.config.proxyId) << "\","
+        << "\"customProxyUrl\":\"" << JsonEscape(s.config.customProxyUrl) << "\","
+        << "\"lastFastProxyId\":\"" << JsonEscape(s.config.lastFastProxyId) << "\","
+        << "\"proxies\":" << SerializeProxiesCatalogJson()
         << "}}";
     return oss.str();
 }
@@ -3775,6 +4297,42 @@ static void PostUpdateStateToUI(const UpdateStateSnapshot& s) {
         g_lastUpdateSnap = s;
     }
     PostJsonToUI(SerializeUpdateStateJson(s));
+}
+
+static std::atomic<bool> g_speedTestBusy{false};
+
+static void SpawnSpeedTestProxiesAsync() {
+    if (g_speedTestBusy.exchange(true)) return;
+    PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":true,\"results\":[]}}");
+    std::thread([]() {
+        std::string fastestId;
+        auto results = SpeedTestGitHubProxiesSync(true, &fastestId);
+        UpdateConfig cfg = LoadUpdateConfig();
+        std::ostringstream oss;
+        oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
+            << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
+            << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
+            << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
+            << "\"results\":[";
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            oss << "{\"id\":\"" << JsonEscape(r.id)
+                << "\",\"label\":\"" << JsonEscape(r.label)
+                << "\",\"ok\":" << (r.ok ? "true" : "false")
+                << ",\"elapsedMs\":" << r.elapsedMs
+                << ",\"status\":" << r.status
+                << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
+                << (i + 1 < results.size() ? "," : "");
+        }
+        oss << "]}}";
+        PostJsonToUI(oss.str());
+        if (!fastestId.empty()) {
+            SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
+        } else {
+            SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
+        }
+        g_speedTestBusy = false;
+    }).detach();
 }
 
 static void SpawnCheckUpdateAsync(bool silent) {
@@ -3827,33 +4385,75 @@ static void SpawnDownloadUpdateAsync() {
     }
 
     std::thread([rel, baseSnap]() mutable {
+        UpdateConfig cfg = LoadUpdateConfig();
+        baseSnap.config = cfg;
         baseSnap.silent = false;
         baseSnap.state = "downloading";
         baseSnap.progress = 0;
         baseSnap.downloadedBytes = 0;
         baseSnap.totalBytes = rel.assetSize;
         baseSnap.speedBps = 0;
-        baseSnap.message = "正在下载 " + rel.assetName + "...";
-        PostUpdateStateToUI(baseSnap);
-        SendLogToUI("STEP", "开始下载新版本 v" + rel.version + " (" + rel.assetName + ")", false);
+        if (cfg.proxyMode == "auto" && cfg.lastFastProxyId.empty()) {
+            baseSnap.message = "正在自动优选最快的 GitHub 加速节点...";
+            PostUpdateStateToUI(baseSnap);
+        }
+        auto proxyChain = ResolveUpdateProxyChain(cfg, cfg.proxyMode == "auto");
+        cfg = LoadUpdateConfig();
+        baseSnap.config = cfg;
 
         fs::path stagingPath = GetUpdatesDir() / L"AdobeTools_update.exe";
         std::string err;
-        bool dlOk = WinHttpDownloadToFile(
-            rel.assetUrl,
-            stagingPath,
-            rel.assetSize,
-            g_updateCancel,
-            [&](int64_t downloaded, int64_t total, int64_t speedBps) {
-                baseSnap.state = "downloading";
-                baseSnap.downloadedBytes = downloaded;
-                baseSnap.totalBytes = total;
-                baseSnap.speedBps = speedBps;
-                baseSnap.progress = (total > 0) ? (int)std::min<int64_t>(99, (downloaded * 100) / total) : 50;
-                baseSnap.message = "正在下载 " + rel.assetName + "...";
-                PostUpdateStateToUI(baseSnap);
-            },
-            err);
+        bool dlOk = false;
+        GitHubProxyNode winnerProxy = FindGitHubProxyById("direct");
+
+        for (size_t pi = 0; pi < proxyChain.size(); ++pi) {
+            if (g_updateCancel.load()) break;
+            const auto& proxy = proxyChain[pi];
+            std::string dlUrl = ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl);
+            baseSnap.proxyId = proxy.id;
+            baseSnap.proxyLabel = proxy.label;
+            baseSnap.progress = 0;
+            baseSnap.downloadedBytes = 0;
+            baseSnap.speedBps = 0;
+            std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
+            baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
+            PostUpdateStateToUI(baseSnap);
+            SendLogToUI("STEP", "开始通过 " + viaTag + " 下载新版本 v" + rel.version + " (" + rel.assetName + ")", false);
+
+            std::string tryErr;
+            bool ok = WinHttpDownloadToFile(
+                dlUrl,
+                stagingPath,
+                rel.assetSize,
+                g_updateCancel,
+                [&](int64_t downloaded, int64_t total, int64_t speedBps) {
+                    baseSnap.state = "downloading";
+                    baseSnap.downloadedBytes = downloaded;
+                    baseSnap.totalBytes = total;
+                    baseSnap.speedBps = speedBps;
+                    baseSnap.progress = (total > 0) ? (int)std::min<int64_t>(99, (downloaded * 100) / total) : 50;
+                    baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
+                    PostUpdateStateToUI(baseSnap);
+                },
+                tryErr);
+            if (ok && VerifyWindowsPeFile(stagingPath, tryErr)) {
+                dlOk = true;
+                winnerProxy = proxy;
+                if (cfg.proxyMode == "auto" && proxy.id != "custom" && proxy.id != "direct") {
+                    cfg.lastFastProxyId = proxy.id;
+                    SaveUpdateConfig(cfg);
+                    baseSnap.config = cfg;
+                }
+                break;
+            }
+            std::error_code ec;
+            fs::remove(stagingPath, ec);
+            err = tryErr;
+            if (g_updateCancel.load()) break;
+            if (pi + 1 < proxyChain.size()) {
+                SendLogToUI("WARN", viaTag + " 下载失败（" + tryErr + "），自动切换备用节点重试...", false);
+            }
+        }
 
         if (!dlOk) {
             if (g_updateCancel.load()) {
@@ -3865,49 +4465,45 @@ static void SpawnDownloadUpdateAsync() {
                 SendLogToUI("INFO", "已取消更新下载", false);
             } else {
                 baseSnap.state = "error";
-                baseSnap.message = err;
-                SendLogToUI("WARN", "下载更新失败：" + err, false);
+                baseSnap.message = err.empty() ? "所有加速镜像与直连均下载失败" : err;
+                SendLogToUI("WARN", "下载更新失败：" + baseSnap.message, false);
             }
             PostUpdateStateToUI(baseSnap);
             g_updateBusy = false;
             return;
         }
 
-        // Verify PE & optional SHA-256
+        // Verify PE & optional SHA-256 (prefer direct GitHub for independent checksum verification, then proxy fallback)
         baseSnap.state = "verifying";
         baseSnap.progress = 100;
         baseSnap.message = "正在校验文件完整性与数字结构...";
         PostUpdateStateToUI(baseSnap);
 
-        if (!VerifyWindowsPeFile(stagingPath, err)) {
-            std::error_code ec;
-            fs::remove(stagingPath, ec);
-            baseSnap.state = "error";
-            baseSnap.message = err;
-            PostUpdateStateToUI(baseSnap);
-            SendLogToUI("WARN", "更新校验失败：" + err, false);
-            g_updateBusy = false;
-            return;
-        }
-
         if (!rel.checksumAssetUrl.empty()) {
-            DWORD sumStatus = 0;
-            std::string sumBody, sumErr;
-            if (WinHttpGetString(rel.checksumAssetUrl, L"", sumStatus, sumBody, sumErr) && sumStatus >= 200 && sumStatus < 300) {
-                std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
-                if (!expected.empty()) {
-                    std::string actual;
-                    if (!ComputeFileSha256Hex(stagingPath, actual) || actual != expected) {
-                        std::error_code ec;
-                        fs::remove(stagingPath, ec);
-                        baseSnap.state = "error";
-                        baseSnap.message = "SHA-256 完整性校验失败，已中止更新以保护系统安全";
-                        PostUpdateStateToUI(baseSnap);
-                        SendLogToUI("WARN", baseSnap.message, false);
-                        g_updateBusy = false;
-                        return;
+            std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
+            if (!winnerProxy.baseUrl.empty()) {
+                sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, winnerProxy.baseUrl));
+            }
+            for (const auto& sumUrl : sumUrls) {
+                DWORD sumStatus = 0;
+                std::string sumBody, sumErr;
+                if (WinHttpGetString(sumUrl, L"", sumStatus, sumBody, sumErr, false, 8000) && sumStatus >= 200 && sumStatus < 300) {
+                    std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
+                    if (!expected.empty()) {
+                        std::string actual;
+                        if (!ComputeFileSha256Hex(stagingPath, actual) || actual != expected) {
+                            std::error_code ec;
+                            fs::remove(stagingPath, ec);
+                            baseSnap.state = "error";
+                            baseSnap.message = "SHA-256 完整性校验失败，已中止更新以保护系统安全";
+                            PostUpdateStateToUI(baseSnap);
+                            SendLogToUI("WARN", baseSnap.message, false);
+                            g_updateBusy = false;
+                            return;
+                        }
+                        SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
+                        break;
                     }
-                    SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
                 }
             }
         }
@@ -3990,7 +4586,12 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"updateConfig\":{"
         << "\"autoCheck\":" << (updCfg.autoCheck ? "true" : "false") << ","
         << "\"ignoredVersion\":\"" << JsonEscape(updCfg.ignoredVersion) << "\","
-        << "\"lastChecked\":\"" << JsonEscape(updCfg.lastChecked) << "\"},";
+        << "\"lastChecked\":\"" << JsonEscape(updCfg.lastChecked) << "\","
+        << "\"proxyMode\":\"" << JsonEscape(updCfg.proxyMode) << "\","
+        << "\"selectedProxyId\":\"" << JsonEscape(updCfg.proxyId) << "\","
+        << "\"customProxyUrl\":\"" << JsonEscape(updCfg.customProxyUrl) << "\","
+        << "\"lastFastProxyId\":\"" << JsonEscape(updCfg.lastFastProxyId) << "\","
+        << "\"proxies\":" << SerializeProxiesCatalogJson() << "},";
     oss << "\"isAdmin\":" << (isAdmin ? "true" : "false") << ",";
     oss << "\"fwServiceRunning\":" << (fwSvc ? "true" : "false") << ",";
     oss << "\"fwActiveProfileEnabled\":" << (fwActiveProfile ? "true" : "false") << ",";
@@ -4174,9 +4775,9 @@ static void HandleWebMessage(const std::string& jsonMsg) {
     } else if (cmd == "selftest") {
         if (g_workerBusy.exchange(true)) return;
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 21 项 Hosts、自动更新、Mihomo、安全过滤与 AI 插件模式自检：", false);
+            SendLogToUI("STEP", "开始运行内置 23 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤与状态持久自检：", false);
             int fails = RunSelfTestEngine(SendLogToUI);
-            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (21/21 PASS)" : "自检发现异常");
+            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (23/23 PASS)" : "自检发现异常");
             PostJsonToUI(BuildStatusJsonPayload());
             g_workerBusy = false;
         }).detach();
@@ -4192,7 +4793,7 @@ static void HandleWebMessage(const std::string& jsonMsg) {
     } else if (cmd == "syncCloudDomains") {
         if (g_workerBusy.exchange(true)) return;
         std::thread([]() {
-            SendLogToUI("STEP", "正在同步最新云端防弹窗域名库 (a-dove-is-dumb，仅限 Adobe 域名白名单)...", false);
+            SendLogToUI("STEP", "正在同步最新云端防弹窗域名库 (a-dove-is-dumb，自动走 GitHub 加速代理且仅限 Adobe 域名)...", false);
             SendProgressToUI(40, "正在同步最新云端 Adobe 防弹窗域名库...");
             size_t count = 0;
             std::string src, err;
@@ -4208,17 +4809,18 @@ static void HandleWebMessage(const std::string& jsonMsg) {
             g_workerBusy = false;
         }).detach();
     } else if (cmd == "exportMihomoRules") {
+        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", LoadSavedAiPluginMode());
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
-        std::thread([extraCopy]() {
+        std::thread([extraCopy, aiPluginMode]() {
             fs::path outDir;
             std::string err;
-            if (ExportMihomoRulesToDisk(extraCopy, outDir, err)) {
+            if (ExportMihomoRulesToDisk(extraCopy, outDir, err, aiPluginMode)) {
                 std::string dirUtf8 = WideToUtf8(outDir.wstring());
-                SendLogToUI("OK", "已导出 Mihomo 防侧漏规则集至: " + dirUtf8, false);
+                SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + dirUtf8, false);
                 PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(dirUtf8) + "\"}");
                 std::wstring arg = L"/select,\"" + (outDir / L"adobe-block.yaml").wstring() + L"\"";
                 ShellExecuteW(g_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
@@ -4226,6 +4828,8 @@ static void HandleWebMessage(const std::string& jsonMsg) {
                 SendLogToUI("WARN", "导出 Mihomo 规则集失败：" + err, false);
             }
         }).detach();
+    } else if (cmd == "speedTestProxies") {
+        SpawnSpeedTestProxiesAsync();
     } else if (cmd == "checkUpdate") {
         bool silent = JsonGetBool(jsonMsg, "silent", false);
         SpawnCheckUpdateAsync(silent);
@@ -4241,6 +4845,17 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         if (jsonMsg.find("\"ignoredVersion\"") != std::string::npos) {
             cfg.ignoredVersion = JsonGetString(jsonMsg, "ignoredVersion");
         }
+        if (jsonMsg.find("\"proxyMode\"") != std::string::npos) {
+            std::string pm = ToLowerAscii(Trim(JsonGetString(jsonMsg, "proxyMode")));
+            if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
+        }
+        if (jsonMsg.find("\"proxyId\"") != std::string::npos) {
+            cfg.proxyId = Trim(JsonGetString(jsonMsg, "proxyId"));
+        }
+        if (jsonMsg.find("\"customProxyUrl\"") != std::string::npos) {
+            std::string rawCustom = Trim(JsonGetString(jsonMsg, "customProxyUrl"));
+            cfg.customProxyUrl = rawCustom.empty() ? "" : NormalizeProxyBaseUrl(rawCustom);
+        }
         SaveUpdateConfig(cfg);
         UpdateStateSnapshot snap;
         {
@@ -4248,6 +4863,9 @@ static void HandleWebMessage(const std::string& jsonMsg) {
             snap = g_lastUpdateSnap;
             snap.currentVersion = kAppVersion;
             snap.config = cfg;
+            GitHubProxyNode disp = GetPrimaryDisplayProxy(cfg);
+            snap.proxyId = disp.id;
+            snap.proxyLabel = disp.label;
         }
         PostUpdateStateToUI(snap);
     } else if (cmd == "apply") {
@@ -4592,15 +5210,26 @@ static int RunCliAction(const std::string& action, const std::vector<std::string
         return 0;
     }
 
-    if (action == "export-mihomo") {
+    if (action == "export-mihomo" || action == "export-mihomo-ai") {
+        bool aiMode = (action == "export-mihomo-ai");
         fs::path outDir;
         std::string err;
-        if (ExportMihomoRulesToDisk(extraPaths, outDir, err)) {
-            cliLog("OK", "已导出 Mihomo 防侧漏规则集至: " + WideToUtf8(outDir.wstring()), true);
+        if (ExportMihomoRulesToDisk(extraPaths, outDir, err, aiMode)) {
+            cliLog("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiMode ? "（AI 插件兼容模式）" : "") + "至: " + WideToUtf8(outDir.wstring()), true);
             return 0;
         }
         cliLog("FAIL", "导出 Mihomo 规则集失败: " + err, false);
         return 1;
+    }
+
+    if (action == "speedtest-proxies") {
+        std::string fastest;
+        auto results = SpeedTestGitHubProxiesSync(true, &fastest);
+        for (const auto& r : results) {
+            cliLog(r.ok ? "OK" : "WARN", r.label + " — " + (r.ok ? (std::to_string(r.elapsedMs) + " ms") : r.error), false);
+        }
+        if (!fastest.empty()) cliLog("DONE", "最快节点：" + fastest, true);
+        return 0;
     }
 
     if (action == "sync-domains") {
@@ -4631,31 +5260,48 @@ static int RunCliAction(const std::string& action, const std::vector<std::string
             fs::path staging = GetUpdatesDir() / L"AdobeTools_update.exe";
             std::atomic<bool> cancelFlag{false};
             std::string err;
-            cliLog("STEP", "正在下载 " + rel.assetName + "...", false);
-            if (!WinHttpDownloadToFile(rel.assetUrl, staging, rel.assetSize, cancelFlag, nullptr, err)) {
+            UpdateConfig cfg = LoadUpdateConfig();
+            auto chain = ResolveUpdateProxyChain(cfg, cfg.proxyMode == "auto");
+            bool dlOk = false;
+            GitHubProxyNode winner = FindGitHubProxyById("direct");
+            for (const auto& proxy : chain) {
+                std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
+                cliLog("STEP", "正在通过 " + viaTag + " 下载 " + rel.assetName + "...", false);
+                std::string tryErr;
+                if (WinHttpDownloadToFile(ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl), staging, rel.assetSize, cancelFlag, nullptr, tryErr) &&
+                    VerifyWindowsPeFile(staging, tryErr)) {
+                    dlOk = true;
+                    winner = proxy;
+                    break;
+                }
+                std::error_code ec;
+                fs::remove(staging, ec);
+                err = tryErr;
+                cliLog("WARN", viaTag + " 失败：" + tryErr, false);
+            }
+            if (!dlOk) {
                 cliLog("FAIL", "下载失败：" + err, false);
                 return 1;
             }
-            if (!VerifyWindowsPeFile(staging, err)) {
-                std::error_code ec;
-                fs::remove(staging, ec);
-                cliLog("FAIL", "校验失败：" + err, false);
-                return 1;
-            }
             if (!rel.checksumAssetUrl.empty()) {
-                DWORD sc = 0;
-                std::string sumBody, sumErr;
-                if (WinHttpGetString(rel.checksumAssetUrl, L"", sc, sumBody, sumErr) && sc >= 200 && sc < 300) {
-                    std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
-                    if (!expected.empty()) {
-                        std::string actual;
-                        if (!ComputeFileSha256Hex(staging, actual) || actual != expected) {
-                            std::error_code ec;
-                            fs::remove(staging, ec);
-                            cliLog("FAIL", "SHA-256 校验失败，已中止更新", false);
-                            return 1;
+                std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
+                if (!winner.baseUrl.empty()) sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, winner.baseUrl));
+                for (const auto& sumUrl : sumUrls) {
+                    DWORD sc = 0;
+                    std::string sumBody, sumErr;
+                    if (WinHttpGetString(sumUrl, L"", sc, sumBody, sumErr, false, 8000) && sc >= 200 && sc < 300) {
+                        std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
+                        if (!expected.empty()) {
+                            std::string actual;
+                            if (!ComputeFileSha256Hex(staging, actual) || actual != expected) {
+                                std::error_code ec;
+                                fs::remove(staging, ec);
+                                cliLog("FAIL", "SHA-256 校验失败，已中止更新", false);
+                                return 1;
+                            }
+                            cliLog("OK", "SHA-256 校验通过：" + actual, false);
+                            break;
                         }
-                        cliLog("OK", "SHA-256 校验通过：" + actual, false);
                     }
                 }
             }
@@ -4689,7 +5335,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             while (!lower.empty() && (lower[0] == '-' || lower[0] == '/')) lower.erase(0, 1);
 
             if (lower == "apply" || lower == "apply-ai" || lower == "revert" || lower == "status" || lower == "selftest" ||
-                lower == "check-update" || lower == "update" || lower == "export-mihomo" || lower == "sync-domains" || lower == "repair-network") {
+                lower == "check-update" || lower == "update" || lower == "export-mihomo" || lower == "export-mihomo-ai" ||
+                lower == "sync-domains" || lower == "repair-network" || lower == "speedtest-proxies") {
                 cliAction = lower;
             } else if (lower == "gui-preview" && i + 1 < argc) {
                 g_previewBasePng = argv[++i];

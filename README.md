@@ -84,11 +84,12 @@ rules:
 
 仓库 `rules/mihomo/` 下同时提供了 `adobe-block.yaml`（`classical` 含域名与进程名）、`adobe-domain.yaml`（`domain` 格式）和 `adobe-block.list`（纯文本格式），按需引用即可。
 
-## 自动更新
+## 自动更新与 GitHub 下载加速
 
-软件打开后会默认检查 GitHub Releases 上有没有新版本（可以在更新窗口里关掉自动检查，或者跳过某个版本）。
+软件内置 **15 个 GitHub 加速镜像节点**（支持一键并发测速、自动优选最快节点、失败自动切换备用节点、手动指定镜像、自定义 HTTPS 镜像以及 GitHub 直连），自动加速以下操作：
 
-更新前会核对文件完整性和 `SHA256SUMS.txt`：Windows 端校验完会直接替换当前 `.exe` 并自动重启，macOS 端会把安装包下到 `~/Downloads` 并打开。
+- **软件自动更新**：检查新版本（即使 `api.github.com` 不可达或限流也能通过加速镜像发现新版本）并高速下载安装包；更新前仍强制核对 PE 结构与 `SHA256SUMS.txt` 完整性校验，Windows 自动替换并重启，macOS 下载至 `~/Downloads` 自动打开。
+- **云端防弹窗域名库同步**：一键拉取 `a-dove-is-dumb` 7,500+ 动态防弹窗域名时自动优先走 GitHub 加速通道。
 
 ## 命令行用法（Windows）
 
@@ -105,17 +106,19 @@ rules:
 # 带上自定义目录启动界面
 & '.\Adobe Tools.exe' "D:\Adobe"
 
-# 检查更新 / 直接更新
+# 检查更新 / 通过加速代理更新 / 并发测速 GitHub 加速节点
 & '.\Adobe Tools.exe' check-update
 & '.\Adobe Tools.exe' update
+& '.\Adobe Tools.exe' speedtest-proxies
 
-# 同步云端最新防弹窗域名库（a-dove-is-dumb，严格仅保留 Adobe 域名）
+# 同步云端最新防弹窗域名库（自动走 GitHub 加速代理，严格仅保留 Adobe 域名）
 & '.\Adobe Tools.exe' sync-domains
 
-# 导出 Mihomo 防侧漏规则集（含本机扫描到的 Adobe 进程名）
+# 导出 Mihomo 防侧漏规则集（彻底断网 / AI 插件兼容模式）
 & '.\Adobe Tools.exe' export-mihomo
+& '.\Adobe Tools.exe' export-mihomo-ai
 
-# 跑内置的 21 项逻辑与防误伤自检（hosts 幂等性 + 自动更新 + Mihomo + 防断网 + AI 插件模式）
+# 跑内置的 23 项逻辑与防误伤自检（hosts + 自动更新 + GitHub 代理 + Mihomo + 防断网 + AI 模式 + 状态持久化）
 & '.\Adobe Tools.exe' selftest
 ```
 

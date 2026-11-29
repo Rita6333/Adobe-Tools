@@ -1610,8 +1610,9 @@
   }
 
   .update-modal {
-    width: 486px;
+    width: 520px;
     max-width: 100%;
+    max-height: calc(100vh - 32px);
     background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 18px;
@@ -1665,7 +1666,10 @@
     padding: 16px 18px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 11px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
   }
 
   .update-hero {
@@ -1823,6 +1827,165 @@
     color: var(--ink-muted);
   }
 
+  /* GitHub Proxy Acceleration Card inside Update Modal */
+  .proxy-card {
+    padding: 10px 13px;
+    border-radius: 11px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .proxy-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .proxy-card-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+  .proxy-card-title strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+  .proxy-active-pill {
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--emerald-soft);
+    color: var(--emerald);
+    max-width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .proxy-quick-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .proxy-mini-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.16s ease;
+  }
+  .proxy-mini-btn:hover:not(:disabled) {
+    color: var(--ink);
+    border-color: var(--emerald-ring);
+  }
+  .proxy-mini-btn.active {
+    background: var(--emerald-soft);
+    border-color: var(--emerald-ring);
+    color: var(--emerald);
+  }
+  .proxy-mini-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .proxy-drawer {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .proxy-drawer.open {
+    display: flex;
+  }
+  .proxy-custom-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .proxy-custom-input {
+    flex: 1;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    outline: none;
+    user-select: text;
+  }
+  .proxy-custom-input:focus {
+    border-color: var(--emerald-ring);
+  }
+  .proxy-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    max-height: 146px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .proxy-node-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-secondary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+  }
+  .proxy-node-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--ink);
+  }
+  .proxy-node-btn.selected {
+    border-color: var(--emerald-ring);
+    background: var(--emerald-soft);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .proxy-node-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .proxy-node-ms {
+    font-size: 10.5px;
+    flex-shrink: 0;
+    color: var(--ink-muted);
+  }
+  .proxy-node-ms.fast {
+    color: var(--emerald);
+    font-weight: 700;
+  }
+  .proxy-node-ms.bad {
+    color: var(--amber);
+  }
+
   .update-modal-foot {
     padding: 12px 18px;
     border-top: 1px solid var(--border);
@@ -1876,7 +2039,7 @@
       <span class="brand-name">Adobe Tools</span>
       <span class="brand-author">by RITA</span>
       <button id="btnVersionPill" class="brand-version" type="button" title="当前版本 · 点击检查更新" onclick="openUpdateModal()">
-        <span id="txtAppVersion">v2.3.0</span>
+        <span id="txtAppVersion">v2.3.1</span>
         <span id="dotVersionUpdate" class="update-dot"></span>
       </button>
     </div>
@@ -2075,7 +2238,7 @@
         <div class="footer-right">
           <button class="footer-action-link" type="button" title="自动检查并修复断网异常规则、默认出站策略与 DNS 残留" onclick="triggerNetworkRepair()">网络急救</button>
           <button class="footer-action-link" type="button" onclick="openUpdateModal()">检查更新</button>
-          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">21项自检</button>
+          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">23项自检</button>
           <button class="footer-action-link" type="button" onclick="sendCmd('openStateDir')">状态目录</button>
           <button class="footer-action-link" type="button" onclick="toggleDrawer(true)">执行日志</button>
         </div>
@@ -2166,7 +2329,7 @@
             </div>
           </div>
           <div class="domain-editor-body">
-            <textarea id="txtCustomDomains" class="domain-textarea" spellcheck="false" placeholder="# 一行一个域名，# 开头为注释" oninput="renderMihomoPreview()"></textarea>
+            <textarea id="txtCustomDomains" class="domain-textarea" spellcheck="false" placeholder="# 一行一个域名，# 开头为注释" oninput="customDomainsDirty=true; renderMihomoPreview()"></textarea>
           </div>
         </div>
       </div>
@@ -2210,7 +2373,7 @@
   <div id="logContainer" class="drawer-body"></div>
   <div class="drawer-foot">
     <div style="display:flex; gap:6px;">
-      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">运行 21 项自检</button>
+      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">运行 23 项自检</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="triggerNetworkRepair()">网络急救</button>
     </div>
     <div style="display:flex; gap:6px;">
@@ -2254,9 +2417,9 @@
       <div class="update-hero">
         <div class="update-hero-top">
           <div class="update-ver-flow">
-            <span id="updCurVer" class="update-ver-tag">v2.3.0</span>
+            <span id="updCurVer" class="update-ver-tag">v2.3.1</span>
             <span id="updArrow" style="color:var(--ink-muted); display:none;">→</span>
-            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.3.0</span>
+            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.3.1</span>
           </div>
           <span id="updStatusPill" class="layer-pill">等待检查</span>
         </div>
@@ -2281,6 +2444,29 @@
         <div class="update-prog-sub">
           <span id="updProgBytes">0 KB / 0 KB</span>
           <span id="updProgSpeed">--</span>
+        </div>
+      </div>
+
+      <div class="proxy-card">
+        <div class="proxy-card-head">
+          <div class="proxy-card-title">
+            <strong>GitHub 加速代理</strong>
+            <span id="updProxyActivePill" class="proxy-active-pill" title="用于加速下载更新包与同步云端防弹窗库">自动优选</span>
+          </div>
+          <div class="proxy-quick-btns">
+            <button id="btnProxyModeAuto" class="proxy-mini-btn active" type="button" title="自动测速并选择最快镜像，失败自动切换备用节点" onclick="setProxyMode('auto')">自动</button>
+            <button id="btnProxyModeDirect" class="proxy-mini-btn" type="button" title="直连 GitHub，不走加速代理" onclick="setProxyMode('direct')">直连</button>
+            <button id="btnSpeedTestProxies" class="proxy-mini-btn" type="button" title="并发测试全部内置 GitHub 镜像延迟" onclick="triggerProxySpeedTest()">测速</button>
+            <button id="btnToggleProxyList" class="proxy-mini-btn" type="button" onclick="toggleProxyDrawer()">节点 ▾</button>
+          </div>
+        </div>
+        <div id="proxyDrawer" class="proxy-drawer">
+          <div class="proxy-custom-row">
+            <input id="inputCustomProxy" class="proxy-custom-input" type="text" spellcheck="false" placeholder="自定义镜像地址，如 https://gh-proxy.com/" />
+            <button class="proxy-mini-btn" type="button" onclick="applyCustomProxyUrl()">使用</button>
+            <button class="proxy-mini-btn" type="button" onclick="clearCustomProxyUrl()">清除</button>
+          </div>
+          <div id="proxyNodeGrid" class="proxy-grid"></div>
         </div>
       </div>
 
@@ -2318,15 +2504,214 @@
   let isProtectedNow = null;
   let activeTabIndex = 0;
 
-  let appVersion = "2.3.0";
+  let appVersion = "2.3.1";
   let appPlatform = "windows";
   let aiPluginMode = false;
   let aiModeInitializedFromHost = false;
+  let customDomainsDirty = false;
+  let toastTimer = null;
   let updateState = null;
-  let updateConfig = { autoCheck: true, ignoredVersion: "", lastChecked: "" };
+  let updateConfig = {
+    autoCheck: true,
+    ignoredVersion: "",
+    lastChecked: "",
+    proxyMode: "auto",
+    selectedProxyId: "",
+    customProxyUrl: "",
+    lastFastProxyId: ""
+  };
+  let proxyCatalog = [
+    { id: "tvv.tw", label: "tvv.tw" },
+    { id: "ghproxy.imciel.com", label: "ghproxy.imciel.com" },
+    { id: "fastgit.cc", label: "fastgit.cc" },
+    { id: "cdn.akaere.online", label: "cdn.akaere.online" },
+    { id: "gh-proxy.com", label: "gh-proxy.com" },
+    { id: "ghfile.geekertao.top", label: "ghfile.geekertao.top" },
+    { id: "gh.monlor.com", label: "gh.monlor.com" },
+    { id: "ghfast.top", label: "ghfast.top" },
+    { id: "gh.noki.icu", label: "gh.noki.icu" },
+    { id: "ghp.keleyaa.com", label: "ghp.keleyaa.com" },
+    { id: "gh.dpik.top", label: "gh.dpik.top" },
+    { id: "ghproxy.monkeyray.net", label: "ghproxy.monkeyray.net" },
+    { id: "github.chenc.dev", label: "github.chenc.dev" },
+    { id: "ghproxy.cc", label: "ghproxy.cc" },
+    { id: "gh.llkk.cc", label: "gh.llkk.cc" },
+    { id: "direct", label: "GitHub 直连" }
+  ];
+  let proxySpeedMap = {};
+  let proxySpeedTesting = false;
+  let proxyDrawerOpen = false;
   let autoCheckScheduled = false;
   let bannerDismissedVersion = "";
   let justUpdatedShown = false;
+
+  function toggleProxyDrawer(forceOpen) {
+    proxyDrawerOpen = (typeof forceOpen === "boolean") ? forceOpen : !proxyDrawerOpen;
+    const dr = document.getElementById("proxyDrawer");
+    const btn = document.getElementById("btnToggleProxyList");
+    if (dr) dr.classList.toggle("open", proxyDrawerOpen);
+    if (btn) btn.textContent = proxyDrawerOpen ? "收起 ▴" : "节点 ▾";
+    if (proxyDrawerOpen) renderProxyControls();
+  }
+
+  function setProxyMode(mode) {
+    updateConfig.proxyMode = mode;
+    sendCmd("setUpdateConfig", { proxyMode: mode });
+    renderProxyControls();
+    showToast(mode === "direct" ? "已切换为 GitHub 直连" : "已切换为自动优选最快 GitHub 加速代理");
+  }
+
+  function selectManualProxy(id) {
+    if (id === "direct") {
+      setProxyMode("direct");
+      return;
+    }
+    if (id === "custom") {
+      if (!updateConfig.customProxyUrl) return;
+      updateConfig.proxyMode = "custom";
+      sendCmd("setUpdateConfig", { proxyMode: "custom" });
+      renderProxyControls();
+      showToast("已切换为自定义 GitHub 镜像");
+      return;
+    }
+    updateConfig.proxyMode = "manual";
+    updateConfig.selectedProxyId = id;
+    sendCmd("setUpdateConfig", { proxyMode: "manual", proxyId: id });
+    renderProxyControls();
+    showToast(`已指定 GitHub 加速节点：${id}`);
+  }
+
+  function applyCustomProxyUrl() {
+    const inp = document.getElementById("inputCustomProxy");
+    const raw = (inp ? inp.value : "").trim();
+    if (!raw) {
+      showToast("请输入有效的 HTTPS 镜像地址，例如 https://gh-proxy.com/");
+      return;
+    }
+    let normalized = raw;
+    if (!/^https?:\/\//i.test(normalized)) normalized = "https://" + normalized;
+    normalized = normalized.replace(/\/+$/, "");
+    if (!/^https:\/\//i.test(normalized) && !/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(normalized)) {
+      showToast("出于安全考虑，自定义镜像仅支持 HTTPS 地址");
+      return;
+    }
+    updateConfig.customProxyUrl = normalized;
+    updateConfig.proxyMode = "custom";
+    if (inp) inp.value = normalized;
+    sendCmd("setUpdateConfig", { proxyMode: "custom", customProxyUrl: normalized });
+    renderProxyControls();
+    showToast("已启用自定义 GitHub 加速镜像");
+  }
+
+  function clearCustomProxyUrl() {
+    const inp = document.getElementById("inputCustomProxy");
+    if (inp) inp.value = "";
+    updateConfig.customProxyUrl = "";
+    if (updateConfig.proxyMode === "custom") updateConfig.proxyMode = "auto";
+    sendCmd("setUpdateConfig", { proxyMode: updateConfig.proxyMode, customProxyUrl: "" });
+    renderProxyControls();
+    showToast("已清除自定义镜像，恢复自动优选");
+  }
+
+  function triggerProxySpeedTest() {
+    if (proxySpeedTesting) return;
+    toggleProxyDrawer(true);
+    sendCmd("speedTestProxies");
+  }
+
+  function renderProxyControls() {
+    const mode = updateConfig.proxyMode || "auto";
+    const pill = document.getElementById("updProxyActivePill");
+    const btnAuto = document.getElementById("btnProxyModeAuto");
+    const btnDirect = document.getElementById("btnProxyModeDirect");
+    const btnTest = document.getElementById("btnSpeedTestProxies");
+    if (btnAuto) btnAuto.classList.toggle("active", mode === "auto");
+    if (btnDirect) btnDirect.classList.toggle("active", mode === "direct");
+    if (btnTest) {
+      btnTest.disabled = proxySpeedTesting;
+      btnTest.textContent = proxySpeedTesting ? "测速中..." : "测速";
+    }
+
+    let activeText = "自动优选";
+    if (mode === "direct") {
+      activeText = "GitHub 直连";
+    } else if (mode === "custom" && updateConfig.customProxyUrl) {
+      activeText = "自定义 · " + updateConfig.customProxyUrl.replace(/^https?:\/\//i, "");
+    } else if (mode === "manual" && updateConfig.selectedProxyId) {
+      activeText = updateConfig.selectedProxyId;
+    } else if (updateConfig.lastFastProxyId) {
+      const sp = proxySpeedMap[updateConfig.lastFastProxyId];
+      activeText = `自动 · ${updateConfig.lastFastProxyId}${sp && sp.ok ? " (" + sp.elapsedMs + "ms)" : ""}`;
+    }
+    if (pill) pill.textContent = activeText;
+
+    const inp = document.getElementById("inputCustomProxy");
+    if (inp && document.activeElement !== inp && typeof updateConfig.customProxyUrl === "string") {
+      inp.value = updateConfig.customProxyUrl;
+    }
+
+    const grid = document.getElementById("proxyNodeGrid");
+    if (!grid) return;
+
+    const list = [...proxyCatalog];
+    if (updateConfig.customProxyUrl) {
+      const hostLbl = updateConfig.customProxyUrl.replace(/^https?:\/\//i, "");
+      list.unshift({ id: "custom", label: "自定义 · " + hostLbl });
+    }
+    // Sort by measured latency when speed test results exist
+    if (Object.keys(proxySpeedMap).length > 0) {
+      list.sort((a, b) => {
+        const ra = proxySpeedMap[a.id];
+        const rb = proxySpeedMap[b.id];
+        const aOk = ra ? !!ra.ok : false;
+        const bOk = rb ? !!rb.ok : false;
+        if (aOk !== bOk) return aOk ? -1 : 1;
+        if (aOk && bOk) return (ra.elapsedMs || 99999) - (rb.elapsedMs || 99999);
+        return 0;
+      });
+    }
+
+    const activeId = (mode === "direct") ? "direct"
+      : (mode === "custom" ? "custom"
+      : (mode === "manual" ? updateConfig.selectedProxyId : (updateConfig.lastFastProxyId || "")));
+
+    grid.innerHTML = list.map(p => {
+      const sp = proxySpeedMap[p.id];
+      let msHtml = `<span class="proxy-node-ms">--</span>`;
+      if (proxySpeedTesting && !sp) {
+        msHtml = `<span class="proxy-node-ms">...</span>`;
+      } else if (sp) {
+        msHtml = sp.ok
+          ? `<span class="proxy-node-ms fast">${sp.elapsedMs}ms</span>`
+          : `<span class="proxy-node-ms bad">${escapeHtml(sp.error || "超时")}</span>`;
+      }
+      const isSel = activeId && activeId.toLowerCase() === p.id.toLowerCase();
+      return `<button type="button" class="proxy-node-btn ${isSel ? "selected" : ""}" title="${escapeAttr(p.label)}" onclick="selectManualProxy(${escapeAttr(JSON.stringify(p.id))})"><span class="proxy-node-name">${escapeHtml(p.label)}</span>${msHtml}</button>`;
+    }).join("");
+  }
+
+  function handleProxySpeedTestResult(data) {
+    if (!data) return;
+    proxySpeedTesting = !!data.running;
+    if (proxySpeedTesting) {
+      proxySpeedMap = {};
+      renderProxyControls();
+      return;
+    }
+    const map = {};
+    (data.results || []).forEach(r => { map[r.id] = r; });
+    proxySpeedMap = map;
+    if (typeof data.lastFastProxyId === "string" && data.lastFastProxyId) {
+      updateConfig.lastFastProxyId = data.lastFastProxyId;
+    }
+    renderProxyControls();
+    if (data.fastestId) {
+      const f = map[data.fastestId];
+      showToast(`测速完成，最快节点：${data.fastestId}${f ? " (" + f.elapsedMs + "ms)" : ""}`);
+    } else {
+      showToast("未测得可用镜像，建议尝试直连或自定义镜像");
+    }
+  }
 
   function formatBytes(bytes) {
     const n = Number(bytes) || 0;
@@ -2363,6 +2748,7 @@
   function openUpdateModal() {
     document.getElementById("updateBanner").classList.remove("show");
     document.getElementById("updateModalBackdrop").classList.add("open");
+    renderProxyControls();
     if (!updateState || updateState.state === "idle") {
       triggerCheckUpdate(false);
     } else {
@@ -2536,6 +2922,12 @@
     if (typeof u.autoCheck === "boolean") updateConfig.autoCheck = u.autoCheck;
     if (typeof u.ignoredVersion === "string") updateConfig.ignoredVersion = u.ignoredVersion;
     if (typeof u.lastChecked === "string" && u.lastChecked) updateConfig.lastChecked = u.lastChecked;
+    if (typeof u.proxyMode === "string" && u.proxyMode) updateConfig.proxyMode = u.proxyMode;
+    if (typeof u.selectedProxyId === "string") updateConfig.selectedProxyId = u.selectedProxyId;
+    if (typeof u.customProxyUrl === "string") updateConfig.customProxyUrl = u.customProxyUrl;
+    if (typeof u.lastFastProxyId === "string") updateConfig.lastFastProxyId = u.lastFastProxyId;
+    if (Array.isArray(u.proxies) && u.proxies.length > 0) proxyCatalog = u.proxies;
+    renderProxyControls();
 
     const hasUpdate = u.state === "available" || u.state === "downloading" || u.state === "verifying" || u.state === "installing";
     document.getElementById("btnVersionPill").classList.toggle("has-update", hasUpdate);
@@ -2732,9 +3124,14 @@
 
   function showToast(msg) {
     const t = document.getElementById("toast");
+    if (!t) return;
     t.textContent = msg;
     t.classList.add("show");
-    setTimeout(() => t.classList.remove("show"), 2200);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      t.classList.remove("show");
+      toastTimer = null;
+    }, 2200);
   }
 
   function sendCmd(cmd, payload = {}) {
@@ -2756,7 +3153,7 @@
   }
 
   function setBusy(busy, statusText) {
-    ["btnApply", "btnRevert", "orbBtn"].forEach(id => {
+    ["btnApply", "btnRevert", "orbBtn", "btnSyncCloudDomains", "modeBtnStrict", "modeBtnAi"].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.disabled = busy;
     });
@@ -2828,6 +3225,7 @@
 
   function saveCustomDomains() {
     const content = document.getElementById("txtCustomDomains").value;
+    customDomainsDirty = false;
     sendCmd("saveDomains", { content });
     showToast("自定义域名已保存至 adobe-domains.txt");
   }
@@ -3131,7 +3529,7 @@
   }
 
   function exportMihomoRules() {
-    sendCmd("exportMihomoRules");
+    sendCmd("exportMihomoRules", { aiPluginMode });
   }
 
   function initBuiltinDomains() {
@@ -3296,7 +3694,10 @@
     }
 
     if (typeof s.customDomainsText === "string") {
-      document.getElementById("txtCustomDomains").value = s.customDomainsText;
+      const domEl = document.getElementById("txtCustomDomains");
+      if (domEl && !customDomainsDirty && document.activeElement !== domEl) {
+        domEl.value = s.customDomainsText;
+      }
     }
 
     if (typeof s.appVersion === "string" && s.appVersion) {
@@ -3310,10 +3711,14 @@
     }
     if (s.updateConfig && typeof s.updateConfig === "object") {
       updateConfig = { ...updateConfig, ...s.updateConfig };
+      if (Array.isArray(s.updateConfig.proxies) && s.updateConfig.proxies.length > 0) {
+        proxyCatalog = s.updateConfig.proxies;
+      }
       document.getElementById("chkAutoUpdate").checked = !!updateConfig.autoCheck;
       if (updateConfig.lastChecked) {
         document.getElementById("updLastChecked").textContent = `上次检查：${updateConfig.lastChecked}`;
       }
+      renderProxyControls();
     }
     if (s.justUpdatedFrom && !justUpdatedShown) {
       justUpdatedShown = true;
@@ -3369,6 +3774,8 @@
       applyTheme(msg.value);
     } else if (msg.type === "updateState") {
       updateUpdateUI(msg.data);
+    } else if (msg.type === "proxySpeedTest") {
+      handleProxySpeedTestResult(msg.data);
     } else if (msg.type === "openUpdateModal") {
       openUpdateModal();
     } else if (msg.type === "mihomoExported") {
