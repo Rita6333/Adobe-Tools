@@ -1120,7 +1120,7 @@
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 14px;
+    gap: 11px;
   }
 
   .footer-dot-item {
@@ -1145,6 +1145,7 @@
     color: var(--ink-secondary);
     font-family: inherit;
     font-size: 12px;
+    white-space: nowrap;
     cursor: pointer;
     transition: color 0.15s;
   }
@@ -2039,7 +2040,7 @@
       <span class="brand-name">Adobe Tools</span>
       <span class="brand-author">by RITA</span>
       <button id="btnVersionPill" class="brand-version" type="button" title="当前版本 · 点击检查更新" onclick="openUpdateModal()">
-        <span id="txtAppVersion">v2.3.1</span>
+        <span id="txtAppVersion">v2.3.2</span>
         <span id="dotVersionUpdate" class="update-dot"></span>
       </button>
     </div>
@@ -2101,7 +2102,7 @@
             </div>
             <div class="mode-pills" role="group" aria-label="拦截模式切换">
               <button id="modeBtnStrict" class="mode-pill-btn active" type="button" title="拦截全部 Adobe 主程序与后台校验组件（适合不用 AI 插件、纯离线使用）" onclick="setAiPluginMode(false)">彻底断网</button>
-              <button id="modeBtnAi" class="mode-pill-btn ai-accent" type="button" title="放行 PS/PR/AE 主程序及 CEPHtmlEngine 插件联网，仅拦截正版弹窗域名与后台校验进程（支持 StartAI / ComfyUI / SD / 创成式填充等）" onclick="setAiPluginMode(true)">AI 插件兼容</button>
+              <button id="modeBtnAi" class="mode-pill-btn ai-accent" type="button" title="放行 PS/PR/AE 主程序、CEPHtmlEngine 插件及 Camera Raw AI 选区模型下载域名，仅拦截正版弹窗域名与后台校验进程（支持 StartAI / ComfyUI / SD / Camera Raw AI 蒙版等）" onclick="setAiPluginMode(true)">AI 插件兼容</button>
             </div>
           </div>
           <h1 id="heroTitle" class="hero-title">Adobe 联网尚未拦截</h1>
@@ -2236,9 +2237,10 @@
           </button>
         </div>
         <div class="footer-right">
+          <button class="footer-action-link" type="button" title="备份并重置 Camera Raw AI 选区模型缓存 (ModelZoo)，并检查放行模型下载域名" onclick="triggerAcrModelRepair()">ACR修复</button>
           <button class="footer-action-link" type="button" title="自动检查并修复断网异常规则、默认出站策略与 DNS 残留" onclick="triggerNetworkRepair()">网络急救</button>
           <button class="footer-action-link" type="button" onclick="openUpdateModal()">检查更新</button>
-          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">23项自检</button>
+          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">24项自检</button>
           <button class="footer-action-link" type="button" onclick="sendCmd('openStateDir')">状态目录</button>
           <button class="footer-action-link" type="button" onclick="toggleDrawer(true)">执行日志</button>
         </div>
@@ -2372,11 +2374,12 @@
   </div>
   <div id="logContainer" class="drawer-body"></div>
   <div class="drawer-foot">
-    <div style="display:flex; gap:6px;">
-      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">运行 23 项自检</button>
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">24 项自检</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="triggerNetworkRepair()">网络急救</button>
+      <button class="btn btn-ghost btn-sm" type="button" title="安全备份并重置 Camera Raw ModelZoo 模型缓存，并检查放行模型下载域名" onclick="triggerAcrModelRepair()">ACR 模型修复</button>
     </div>
-    <div style="display:flex; gap:6px;">
+    <div style="display:flex; gap:6px; flex-shrink:0;">
       <button class="btn btn-ghost btn-sm" type="button" onclick="copyLogs()">复制</button>
       <button class="btn btn-ghost btn-sm" type="button" onclick="clearLogs()">清空</button>
     </div>
@@ -2417,9 +2420,9 @@
       <div class="update-hero">
         <div class="update-hero-top">
           <div class="update-ver-flow">
-            <span id="updCurVer" class="update-ver-tag">v2.3.1</span>
+            <span id="updCurVer" class="update-ver-tag">v2.3.2</span>
             <span id="updArrow" style="color:var(--ink-muted); display:none;">→</span>
-            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.3.1</span>
+            <span id="updNewVer" class="update-ver-tag new" style="display:none;">v2.3.2</span>
           </div>
           <span id="updStatusPill" class="layer-pill">等待检查</span>
         </div>
@@ -2504,7 +2507,7 @@
   let isProtectedNow = null;
   let activeTabIndex = 0;
 
-  let appVersion = "2.3.1";
+  let appVersion = "2.3.2";
   let appPlatform = "windows";
   let aiPluginMode = false;
   let aiModeInitializedFromHost = false;
@@ -3209,6 +3212,12 @@
     sendCmd("repairNetwork");
   }
 
+  function triggerAcrModelRepair() {
+    toggleDrawer(true);
+    setBusy(true, "正在诊断并修复 Camera Raw AI 选区模型缓存...");
+    sendCmd("repairAcrModels");
+  }
+
   function triggerSelfTest() {
     toggleDrawer(true);
     sendCmd("selftest");
@@ -3361,12 +3370,15 @@
     "adobe.io", "adobelogin.com", "ims-na1.adobelogin.com", "ims-prod06.adobelogin.com",
     "ims-prod07.adobelogin.com", "adobeid-na1.services.adobe.com", "auth.services.adobe.com",
     "federatedid-na1.services.adobe.com", "na1r.services.adobe.com", "creativesdk.adobe.com",
-    "cc-collab-api.adobe.io", "continuity.adobe.io", "cc-cdn.adobe.com", "ccd.storage.adobe.io"
+    "cc-collab-api.adobe.io", "continuity.adobe.io", "cc-cdn.adobe.com", "ccd.storage.adobe.io",
+    "oobesaas.adobe.com", "cdn-ffc.oobesaas.adobe.com", "ffc-static-cdn.oobesaas.adobe.com",
+    "prod-rel-ffc-ccm.oobesaas.adobe.com", "cr.adobe.com", "crs.cr.adobe.com",
+    "cc-api-data.adobe.io", "ccmdl.adobe.com", "ccmdls.adobe.com"
   ]);
 
   function getMergedMihomoData() {
     const activeSuffixes = aiPluginMode
-      ? mihomoDomainSuffixes.filter(s => s !== "adobe.io" && s !== "adobelogin.com")
+      ? mihomoDomainSuffixes.filter(s => s !== "adobe.io" && s !== "adobelogin.com" && s !== "oobesaas.adobe.com" && s !== "cr.adobe.com")
       : [...mihomoDomainSuffixes];
     const domSet = new Set();
     domainCategories.forEach(cat => cat.items.forEach(d => domSet.add(d.toLowerCase())));
@@ -3413,7 +3425,7 @@
 
   function generateMihomoText(fmt) {
     const { domains, winProcs, macProcs, activeSuffixes } = getMergedMihomoData();
-    const modeTag = aiPluginMode ? "（AI 插件兼容模式：已放行主程序与登录根域）" : "（彻底断网模式）";
+    const modeTag = aiPluginMode ? "（AI 插件兼容模式：已放行主程序、登录根域与 Camera Raw AI 模型）" : "（彻底断网模式）";
     if (fmt === "domain-yaml") {
       return [
         `# Adobe Tools - Mihomo / Clash.Meta 域名规则集 ${modeTag} (behavior: domain)`,

@@ -31,7 +31,7 @@
 
 namespace fs = std::filesystem;
 
-static const char* kAppVersion             = "2.3.1";
+static const char* kAppVersion             = "2.3.2";
 static const char* kGitHubRepo             = "Rita6333/Adobe-Tools";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
@@ -377,7 +377,16 @@ static bool IsAiPluginPreservedDomain(const std::string& rawDomain) {
         "cc-collab-api.adobe.io",
         "continuity.adobe.io",
         "cc-cdn.adobe.com",
-        "ccd.storage.adobe.io"
+        "ccd.storage.adobe.io",
+        "oobesaas.adobe.com",
+        "cdn-ffc.oobesaas.adobe.com",
+        "ffc-static-cdn.oobesaas.adobe.com",
+        "prod-rel-ffc-ccm.oobesaas.adobe.com",
+        "cr.adobe.com",
+        "crs.cr.adobe.com",
+        "cc-api-data.adobe.io",
+        "ccmdl.adobe.com",
+        "ccmdls.adobe.com"
     };
     for (const char* p : kPreserved) {
         if (d == p) return true;
@@ -1096,7 +1105,8 @@ static bool IsAiPluginAllowedMihomoProcWin(const std::string& fname) {
 static std::vector<std::string> GetActiveMihomoDomainSuffixes(bool aiPluginMode) {
     std::vector<std::string> out;
     for (const auto& s : kMihomoDomainSuffixes) {
-        if (aiPluginMode && (s == "adobe.io" || s == "adobelogin.com")) continue;
+        if (aiPluginMode && (s == "adobe.io" || s == "adobelogin.com" ||
+                             s == "oobesaas.adobe.com" || s == "cr.adobe.com")) continue;
         out.push_back(s);
     }
     return out;
@@ -1158,7 +1168,7 @@ static std::string BuildMihomoClassicalYaml(const std::vector<std::string>& doma
     auto activeSuffixes = GetActiveMihomoDomainSuffixes(aiPluginMode);
     auto mergedDomains = MergeMihomoDomains(domains, aiPluginMode);
     auto macProcs = MergeMihomoProcessNamesMac(extraProcs, aiPluginMode);
-    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式：已放行主程序与登录根域）" : "（彻底断网模式）";
+    std::string modeNote = aiPluginMode ? "（AI 插件兼容模式：已放行主程序、登录根域与 Camera Raw AI 模型）" : "（彻底断网模式）";
 
     std::ostringstream oss;
     oss << "# Adobe Tools - Mihomo / Clash.Meta 防侧漏规则集 " << modeNote << " (behavior: classical)\n"
@@ -1218,6 +1228,64 @@ static std::string BuildMihomoClassicalList(const std::vector<std::string>& doma
     oss << "\n# 进程级防侧漏 (macOS)\n";
     for (const auto& p : macProcs) oss << "PROCESS-NAME," << p << "\n";
     return oss.str();
+}
+
+static fs::path GetCameraRawRootDirMac() {
+    return GetHomeDir() / "Library/Application Support/Adobe/CameraRaw";
+}
+
+static fs::path BuildAcrModelBackupPath(const fs::path& modelZooPath, const std::string& stamp) {
+    return modelZooPath.parent_path() / (modelZooPath.filename().string() + ".bak." + stamp);
+}
+
+static std::string FormatCompactTimestampNow() {
+    std::time_t t = std::time(nullptr);
+    std::tm tmBuf{};
+    localtime_r(&t, &tmBuf);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d%02d%02d-%02d%02d%02d",
+                  tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                  tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec);
+    return std::string(buf);
+}
+
+static bool HasUncommentedDomainInHosts(const std::string& hostsText, const std::string& targetDomain) {
+    std::string want = ToLowerAscii(Trim(targetDomain));
+    if (want.empty()) return false;
+    std::istringstream iss(hostsText);
+    std::string line;
+    while (std::getline(iss, line)) {
+        size_t hashPos = line.find('#');
+        if (hashPos != std::string::npos) line = line.substr(0, hashPos);
+        std::istringstream ls(line);
+        std::string tok;
+        bool first = true;
+        while (ls >> tok) {
+            if (first) { first = false; continue; }
+            if (ToLowerAscii(tok) == want) return true;
+        }
+    }
+    return false;
+}
+
+static std::vector<std::string> FindRunningCameraRawHostsMac() {
+    int rc = 0;
+    std::string out = RunCapture("/bin/ps -A -o comm= 2>/dev/null", &rc);
+    std::set<std::string> found;
+    std::istringstream iss(out);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string t = Trim(line);
+        if (t.empty()) continue;
+        std::string fn = fs::path(t).filename().string();
+        std::string low = ToLowerAscii(fn);
+        if (low.rfind("adobe photoshop", 0) == 0 ||
+            low.rfind("adobe bridge", 0) == 0 ||
+            low.rfind("adobe lightroom", 0) == 0) {
+            found.insert(fn);
+        }
+    }
+    return std::vector<std::string>(found.begin(), found.end());
 }
 
 static int RunSelfTestEngine(std::function<void(const std::string&, const std::string&, bool)> logFn) {
@@ -1304,9 +1372,14 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
 
     auto aiDoms = FilterDomainsForAiPluginMode(kBuiltInDomains);
     bool aiHasPopup = std::find(aiDoms.begin(), aiDoms.end(), "lcs-ulecs.adobe.io") != aiDoms.end() &&
-                      std::find(aiDoms.begin(), aiDoms.end(), "prod.adobegenuine.com") != aiDoms.end();
+                      std::find(aiDoms.begin(), aiDoms.end(), "prod.adobegenuine.com") != aiDoms.end() &&
+                      std::find(aiDoms.begin(), aiDoms.end(), "ans.oobesaas.adobe.com") != aiDoms.end();
     bool aiKeepsLogin = std::find(aiDoms.begin(), aiDoms.end(), "adobelogin.com") == aiDoms.end() &&
-                        std::find(aiDoms.begin(), aiDoms.end(), "adobe.io") == aiDoms.end();
+                        std::find(aiDoms.begin(), aiDoms.end(), "adobe.io") == aiDoms.end() &&
+                        std::find(aiDoms.begin(), aiDoms.end(), "cdn-ffc.oobesaas.adobe.com") == aiDoms.end() &&
+                        std::find(aiDoms.begin(), aiDoms.end(), "ffc-static-cdn.oobesaas.adobe.com") == aiDoms.end() &&
+                        std::find(aiDoms.begin(), aiDoms.end(), "crs.cr.adobe.com") == aiDoms.end() &&
+                        std::find(aiDoms.begin(), aiDoms.end(), "cc-api-data.adobe.io") == aiDoms.end();
     std::vector<std::string> bigDoms;
     for (int i = 0; i < 250; ++i) bigDoms.push_back("h" + std::to_string(i) + ".adobestats.io");
     std::string packedBlock = BuildHostsBlock(bigDoms);
@@ -1314,7 +1387,7 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                     IsMacBackgroundHelperApp("/Library/Application Support/Adobe/AdobeGCClient/AdobeGCClient.app") &&
                     !IsMacBackgroundHelperApp("/Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app") &&
                     HostsHasBlock(packedBlock) && (std::count(packedBlock.begin(), packedBlock.end(), '\n') < 80);
-    check(aiModeOk, "AI 插件兼容模式（放行主程序 + 紧凑 Hosts 打包）正常");
+    check(aiModeOk, "AI 插件兼容模式（放行主程序与 Camera Raw AI 模型 + 紧凑 Hosts 打包）正常");
 
     // Check 22: macOS dangerous scan root guard
     bool macRootSafetyOk = IsDangerousMacScanRoot("/") &&
@@ -1325,8 +1398,11 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
                            !IsDangerousMacScanRoot("/Volumes/Work/Adobe");
     check(macRootSafetyOk, "macOS 扫描目录安全校验（拦截系统根目录与误选）正常");
 
-    // Check 23: GitHub acceleration proxy validator + AI-mode Mihomo export
-    std::string aiMihomo = BuildMihomoClassicalYaml({"activate.adobe.com", "adobe.io", "lcs-ulecs.adobe.io"},
+    // Check 23: GitHub acceleration proxy validator + AI-mode Mihomo export (incl. Camera Raw AI endpoints)
+    std::string aiMihomo = BuildMihomoClassicalYaml(
+        {"activate.adobe.com", "adobe.io", "lcs-ulecs.adobe.io",
+         "cdn-ffc.oobesaas.adobe.com", "ffc-static-cdn.oobesaas.adobe.com",
+         "crs.cr.adobe.com", "cc-api-data.adobe.io", "ans.oobesaas.adobe.com"},
         {"/Applications/Adobe Photoshop 2025/Adobe Photoshop 2025.app"}, true);
     bool proxyAndAiMihomoOk =
         (NormalizeProxyBaseUrl("gh-proxy.com/") == "https://gh-proxy.com") &&
@@ -1337,14 +1413,34 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
         IsAllowedMacUpdateUrl("https://tvv.tw/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg") &&
         !IsAllowedMacUpdateUrl("https://evil.example.com/https://github.com/Rita6333/Adobe-Tools/releases/download/v2.3.1/Adobe-Tools-macOS-Universal.pkg") &&
         (aiMihomo.find("DOMAIN-SUFFIX,adobe.io") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN-SUFFIX,oobesaas.adobe.com") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN-SUFFIX,cr.adobe.com") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN,cdn-ffc.oobesaas.adobe.com") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN,crs.cr.adobe.com") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN,cc-api-data.adobe.io") == std::string::npos) &&
+        (aiMihomo.find("DOMAIN,ans.oobesaas.adobe.com") != std::string::npos) &&
         (aiMihomo.find("PROCESS-NAME,Photoshop.exe") == std::string::npos) &&
         (aiMihomo.find("PROCESS-NAME,AdobeGCClient") != std::string::npos) &&
         (aiMihomo.find("DOMAIN,lcs-ulecs.adobe.io") != std::string::npos);
-    check(proxyAndAiMihomoOk, "GitHub 加速代理安全校验与 AI 模式 Mihomo 规则导出正常");
+    check(proxyAndAiMihomoOk, "GitHub 加速代理安全校验与 AI 模式 Mihomo 规则导出（含 Camera Raw 放行）正常");
+
+    // Check 24: Camera Raw ModelZoo backup path & hosts ACR domain detection
+    fs::path sampleZoo = fs::path("/Users/test/Library/Application Support/Adobe/CameraRaw/ModelZoo");
+    fs::path sampleBak = BuildAcrModelBackupPath(sampleZoo, "20261222-053000");
+    std::string sampleHosts =
+        "# 0.0.0.0 crs.cr.adobe.com\n"
+        "0.0.0.0 activate.adobe.com cdn-ffc.oobesaas.adobe.com\n";
+    bool acrHelperOk =
+        (sampleBak.filename().string() == "ModelZoo.bak.20261222-053000") &&
+        (sampleBak.parent_path() == sampleZoo.parent_path()) &&
+        HasUncommentedDomainInHosts(sampleHosts, "cdn-ffc.oobesaas.adobe.com") &&
+        !HasUncommentedDomainInHosts(sampleHosts, "crs.cr.adobe.com") &&
+        !HasUncommentedDomainInHosts(sampleHosts, "0.0.0.0");
+    check(acrHelperOk, "Camera Raw AI 模型缓存备份路径与 Hosts 阻塞检测逻辑正常");
 
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 23 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 24 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -2315,6 +2411,108 @@ static void SyncCloudDomainsMacAsync() {
     }).detach();
 }
 
+static void RunMacAcrModelRepairCore(
+    std::function<void(const std::string&, const std::string&, bool)> logFn,
+    std::function<void(int, const std::string&)> progFn)
+{
+    if (progFn) progFn(15, "1/3 正在检查 Adobe 主程序运行状态...");
+    if (logFn) logFn("STEP", "开始执行 macOS Camera Raw AI 选区模型 (ModelZoo) 诊断与修复", false);
+
+    auto runningHosts = FindRunningCameraRawHostsMac();
+    if (!runningHosts.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < runningHosts.size(); ++i) {
+            if (i > 0) joined += "、";
+            joined += runningHosts[i];
+        }
+        if (progFn) progFn(0, "请先关闭 Adobe 主程序后再试");
+        if (logFn) {
+            logFn("WARN", "检测到正在运行的程序：" + joined + "。请先保存作品并完全退出 Photoshop / Bridge / Lightroom，再执行「ACR 模型修复」。", false);
+        }
+        return;
+    }
+
+    if (progFn) progFn(50, "2/3 正在检查并备份 Camera Raw ModelZoo 模型缓存...");
+    fs::path crRoot = GetCameraRawRootDirMac();
+    std::error_code ec;
+    fs::create_directories(crRoot, ec);
+    if (ec && logFn) {
+        logFn("WARN", "创建 CameraRaw 目录失败：" + crRoot.string(), false);
+    }
+
+    fs::path probeFile = crRoot / ".zaka-acr-write-test.tmp";
+    if (WriteFileUtf8(probeFile, "ok")) {
+        fs::remove(probeFile, ec);
+    } else if (logFn) {
+        logFn("WARN", "CameraRaw 目录可能缺少写入权限：" + crRoot.string(), false);
+    }
+
+    fs::path modelZoo = crRoot / "ModelZoo";
+    if (fs::exists(modelZoo, ec)) {
+        std::string stamp = FormatCompactTimestampNow();
+        fs::path backupPath = BuildAcrModelBackupPath(modelZoo, stamp);
+        int suffix = 1;
+        while (fs::exists(backupPath, ec) && suffix < 100) {
+            backupPath = BuildAcrModelBackupPath(modelZoo, stamp + "-" + std::to_string(suffix++));
+        }
+        ec.clear();
+        fs::rename(modelZoo, backupPath, ec);
+        if (!ec) {
+            if (logFn) logFn("OK", "已将旧 ModelZoo 模型缓存安全备份至：" + backupPath.string() + "（可随时改回原名恢复）", false);
+        } else {
+            if (progFn) progFn(0, "ModelZoo 备份失败");
+            if (logFn) logFn("FAIL", "无法重命名 ModelZoo：" + modelZoo.string(), false);
+            return;
+        }
+    } else {
+        if (logFn) logFn("INFO", "未发现旧 ModelZoo 缓存目录（首次下载或已清理），目录路径：" + crRoot.string(), false);
+    }
+
+    if (progFn) progFn(85, "3/3 正在校验 /etc/hosts 中 Camera Raw 模型下载域名配置...");
+    static const char* kAcrDomains[] = {
+        "cc-cdn.adobe.com",
+        "cdn-ffc.oobesaas.adobe.com",
+        "ffc-static-cdn.oobesaas.adobe.com",
+        "crs.cr.adobe.com",
+        "cc-api-data.adobe.io"
+    };
+    std::string hostsText = ReadFileUtf8(GetSystemHostsPath());
+    bool anyAcrBlocked = false;
+    for (const char* d : kAcrDomains) {
+        if (HasUncommentedDomainInHosts(hostsText, d)) {
+            anyAcrBlocked = true;
+            break;
+        }
+    }
+
+    bool aiMode = LoadSavedAiPluginMode();
+    if (HostsHasBlock(hostsText) && (!aiMode || anyAcrBlocked)) {
+        if (!aiMode) {
+            if (logFn) logFn("WARN", "检测到当前处于「彻底断网」模式，Photoshop 与 Camera Raw 模型域名仍被拦截；请先切换至右上角「AI 插件兼容」并点击应用（或临时还原全部改动）。", false);
+        } else {
+            if (logFn) logFn("WARN", "检测到 /etc/hosts 仍包含旧版 Camera Raw 域名屏蔽项，请点击一次「重新应用拦截」刷新 AI 兼容规则（将自动放行 cdn-ffc / crs.cr / cc-api-data）。", false);
+        }
+    } else if (anyAcrBlocked) {
+        if (logFn) logFn("WARN", "检测到 /etc/hosts 中仍有其他手动屏蔽 Camera Raw 模型域名的规则，请检查并清理。", false);
+    } else {
+        if (logFn) logFn("OK", "/etc/hosts 未屏蔽 Camera Raw 模型下载域名", false);
+    }
+
+    if (progFn) progFn(100, "Camera Raw AI 模型修复准备就绪！");
+    if (logFn) {
+        logFn("DONE", "修复完成！下一步：① 确保处于「AI 插件兼容」或未断网状态（国内直连超时建议配合稳定代理）；② 重启 PS 打开 RAW 图进入 Camera Raw；③ 点右上角「...」→「AI 模型下载...」（若卡 99% 可反复点暂停/继续）。", true);
+    }
+}
+
+static void ExecuteMacAcrModelRepair() {
+    if (g_workerBusy.exchange(true)) return;
+    std::thread([]() {
+        RunMacAcrModelRepairCore(SendLogToUI, SendProgressToUI);
+        PostJsonToUI(BuildStatusJsonPayload());
+        g_workerBusy = false;
+    }).detach();
+}
+
 static void ExecuteMacNetworkRepair() {
     if (g_workerBusy.exchange(true)) return;
     std::thread([]() {
@@ -2882,14 +3080,16 @@ static void ExecuteMacRevert() {
     } else if (cmd == "selftest") {
         if (g_workerBusy.exchange(true)) return;
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 23 项 Hosts、自动更新、GitHub 代理、Mihomo 与安全过滤自检：", false);
+            SendLogToUI("STEP", "开始运行内置 24 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤与 Camera Raw 修复自检：", false);
             int fails = RunSelfTestEngine(SendLogToUI);
-            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (23/23 PASS)" : "自检发现异常");
+            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (24/24 PASS)" : "自检发现异常");
             PostJsonToUI(BuildStatusJsonPayload());
             g_workerBusy = false;
         }).detach();
     } else if (cmd == "repairNetwork") {
         ExecuteMacNetworkRepair();
+    } else if (cmd == "repairAcrModels") {
+        ExecuteMacAcrModelRepair();
     } else if (cmd == "syncCloudDomains") {
         SyncCloudDomainsMacAsync();
     } else if (cmd == "exportMihomoRules") {
@@ -3212,6 +3412,12 @@ int main(int argc, const char* argv[]) {
             std::cout << "  " << tag << "  " << text << "\n";
         });
         return fails == 0 ? 0 : 1;
+    }
+    if (argc >= 2 && (std::string(argv[1]) == "repair-acr-models" || std::string(argv[1]) == "reset-acr-models")) {
+        RunMacAcrModelRepairCore([](const std::string& tag, const std::string& text, bool) {
+            std::cout << "  [" << tag << "] " << text << "\n";
+        }, nullptr);
+        return 0;
     }
 
     @autoreleasepool {
