@@ -9,11 +9,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -27,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -181,6 +185,20 @@ static const std::vector<std::string> kMacResolverDomains = {
     "services.adobe.com"
 };
 
+static const std::vector<std::string> kAdobeCoreGenuineProcesses = {
+    "AdobeGCClient",
+    "AGSService",
+    "AGMService",
+    "agshelper",
+    "Adobe Genuine Helper",
+    "AdobeUpdateService",
+    "AdobeCRDaemon",
+    "Adobe Crash Reporter",
+    "LogTransport",
+    "LogTransport2",
+    "AdobeNotificationClient"
+};
+
 static const std::vector<std::string> kAdobeProcesses = {
     "AdobeGCClient",
     "AGSService",
@@ -303,19 +321,301 @@ static std::string ReadFileUtf8(const fs::path& p) {
     return oss.str();
 }
 
-static bool WriteFileUtf8(const fs::path& p, const std::string& content) {
+static fs::path GetHomeDir() {
+    const char* h = getenv("HOME");
+    return h ? fs::path(h) : fs::path("/tmp");
+}
+
+static fs::path GetUserSupportDir() {
+    return GetHomeDir() / "Library/Application Support/AdobeTools";
+}
+
+// ============================================================================
+// Persistent Error Logging Engine & RAII Helpers (macOS)
+// ============================================================================
+
+struct ScopedAtomicReset {
+    std::atomic<bool>& flag;
+    explicit ScopedAtomicReset(std::atomic<bool>& f) : flag(f) {}
+    ~ScopedAtomicReset() { flag.store(false); }
+    ScopedAtomicReset(const ScopedAtomicReset&) = delete;
+    ScopedAtomicReset& operator=(const ScopedAtomicReset&) = delete;
+};
+
+static std::string CurrentTimeWithMs() {
+    auto now = std::chrono::system_clock::now();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tmBuf{};
+    localtime_r(&t, &tmBuf);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d.%03lld",
+                  tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                  tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec, (long long)ms.count());
+    return std::string(buf);
+}
+
+static std::string FormatErrno(int errNum) {
+    if (errNum == 0) return "errno=0";
+    const char* s = std::strerror(errNum);
+    return "errno=" + std::to_string(errNum) + (s ? (" (" + std::string(s) + ")") : "");
+}
+
+static std::string SanitizeLogMessage(const std::string& msg) {
+    std::string out;
+    out.reserve(msg.size());
+    bool lastWasSpace = false;
+    for (char c : msg) {
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (!out.empty() && !lastWasSpace) out += " | ";
+            lastWasSpace = true;
+        } else if (c == '\t') {
+            out += ' ';
+            lastWasSpace = true;
+        } else {
+            out += c;
+            lastWasSpace = false;
+        }
+    }
+    return Trim(out);
+}
+
+static std::mutex g_errorLogMutex;
+
+static fs::path GetErrorLogPath() {
+    return GetUserSupportDir() / "logs/error.log";
+}
+
+static bool WriteLogLineToPath(const fs::path& logPath, const std::string& level,
+                               const std::string& module, const std::string& message,
+                               size_t maxBytes = 2 * 1024 * 1024) {
+    try {
+        std::error_code ec;
+        if (logPath.has_parent_path()) fs::create_directories(logPath.parent_path(), ec);
+        if (fs::exists(logPath, ec)) {
+            auto sz = fs::file_size(logPath, ec);
+            if (!ec && sz >= maxBytes) {
+                fs::path rotated(logPath.string() + ".1");
+                fs::remove(rotated, ec);
+                fs::rename(logPath, rotated, ec);
+            }
+        }
+        std::ofstream ofs(logPath, std::ios::binary | std::ios::app);
+        if (!ofs) return false;
+        std::string lvl = level;
+        while (lvl.size() < 5) lvl += ' ';
+        std::string line = "[" + CurrentTimeWithMs() + "] [" + lvl + "] [" + module + "] " +
+                           SanitizeLogMessage(message) + "\n";
+        ofs.write(line.data(), (std::streamsize)line.size());
+        ofs.flush();
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+static std::string g_lastLoggedMsg;
+static std::chrono::steady_clock::time_point g_lastLoggedAt{};
+
+static void WriteErrorLog(const std::string& level, const std::string& module, const std::string& message) {
+    fs::path p = GetErrorLogPath();
+    std::string sanitized = SanitizeLogMessage(message);
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_errorLogMutex);
+    if ((module == "UI-Log" || module == "CLI") && sanitized == g_lastLoggedMsg &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastLoggedAt).count() < 500) {
+        return;
+    }
+    g_lastLoggedMsg = sanitized;
+    g_lastLoggedAt = now;
+    WriteLogLineToPath(p, level, module, sanitized);
+}
+
+static void LogError(const std::string& module, const std::string& message) {
+    WriteErrorLog("ERROR", module, message);
+}
+
+static void LogWarn(const std::string& module, const std::string& message) {
+    WriteErrorLog("WARN", module, message);
+}
+
+static void LogInfoFile(const std::string& module, const std::string& message) {
+    WriteErrorLog("INFO", module, message);
+}
+
+static uint64_t GetErrorLogFileSize() {
     std::error_code ec;
-    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    ofs.write(content.data(), (std::streamsize)content.size());
-    return ofs.good();
+    fs::path p = GetErrorLogPath();
+    if (!fs::exists(p, ec)) return 0;
+    auto sz = fs::file_size(p, ec);
+    return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
+static std::string ReadLogTailLines(const fs::path& logPath, size_t maxLines = 40) {
+    std::ifstream ifs(logPath, std::ios::binary);
+    if (!ifs) return "";
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (lines.size() > maxLines * 2) {
+            lines.erase(lines.begin(), lines.begin() + (lines.size() - maxLines));
+        }
+    }
+    size_t start = lines.size() > maxLines ? (lines.size() - maxLines) : 0;
+    std::ostringstream oss;
+    for (size_t i = start; i < lines.size(); ++i) {
+        oss << lines[i] << "\n";
+    }
+    return oss.str();
+}
+
+static bool ClearErrorLogFile() {
+    fs::path p = GetErrorLogPath();
+    std::lock_guard<std::mutex> lock(g_errorLogMutex);
+    try {
+        std::error_code ec;
+        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        std::string line = "[" + CurrentTimeWithMs() + "] [INFO ] [Logger] 错误日志已手动清空 (Adobe Tools v" +
+                           std::string(kAppVersion) + ")\n";
+        ofs.write(line.data(), (std::streamsize)line.size());
+        ofs.flush();
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+static void LogSessionBanner(const std::string& entryMode) {
+    @autoreleasepool {
+        NSString* osVer = [[NSProcessInfo processInfo] operatingSystemVersionString];
+        NSString* bundleP = [[NSBundle mainBundle] bundlePath];
+        std::ostringstream oss;
+        oss << "=== 启动 Adobe Tools v" << kAppVersion
+            << " | Platform=macOS"
+            << " | OS=" << (osVer ? std::string([osVer UTF8String]) : "unknown")
+            << " | Mode=" << entryMode
+            << " | PID=" << getpid()
+            << " | Bundle=" << (bundleP ? std::string([bundleP UTF8String]) : "")
+            << " ===";
+        LogInfoFile("App", oss.str());
+    }
+}
+
+static void MacUncaughtNSExceptionHandler(NSException* exception) {
+    @autoreleasepool {
+        std::string name = exception.name ? std::string([exception.name UTF8String]) : "NSException";
+        std::string reason = exception.reason ? std::string([exception.reason UTF8String]) : "";
+        LogError("Crash", "未捕获 Objective-C 异常: " + name + " | " + reason);
+    }
+}
+
+static void InstallCrashHandlers() {
+    NSSetUncaughtExceptionHandler(&MacUncaughtNSExceptionHandler);
+    std::set_terminate([]() {
+        std::string reason = "std::terminate 被触发（未捕获的 C++ 异常）";
+        if (auto eptr = std::current_exception()) {
+            try {
+                std::rethrow_exception(eptr);
+            } catch (const std::exception& e) {
+                reason = std::string("未捕获 C++ 异常: ") + e.what();
+            } catch (...) {
+                reason = "未捕获未知类型 C++ 异常";
+            }
+        }
+        LogError("Crash", reason);
+        std::abort();
+    });
+}
+
+// Strict JSON dictionary parser backed by NSJSONSerialization
+static NSDictionary* ParseJsonObjectDict(const std::string& jsonStr) {
+    if (jsonStr.empty()) return nil;
+    NSData* data = [NSData dataWithBytes:jsonStr.data() length:jsonStr.size()];
+    if (!data) return nil;
+    NSError* err = nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+    if (err || ![obj isKindOfClass:[NSDictionary class]]) return nil;
+    return (NSDictionary*)obj;
+}
+
+static bool JsonDictHasKey(NSDictionary* dict, const char* key) {
+    if (!dict || !key) return false;
+    NSString* nsKey = [NSString stringWithUTF8String:key];
+    return nsKey && dict[nsKey] != nil;
+}
+
+static std::string JsonDictGetString(NSDictionary* dict, const char* key, const std::string& def = "") {
+    if (!dict || !key) return def;
+    NSString* nsKey = [NSString stringWithUTF8String:key];
+    id val = nsKey ? dict[nsKey] : nil;
+    if ([val isKindOfClass:[NSString class]]) {
+        const char* utf8 = [(NSString*)val UTF8String];
+        return utf8 ? std::string(utf8) : def;
+    }
+    return def;
+}
+
+static bool JsonDictGetBool(NSDictionary* dict, const char* key, bool def = false) {
+    if (!dict || !key) return def;
+    NSString* nsKey = [NSString stringWithUTF8String:key];
+    id val = nsKey ? dict[nsKey] : nil;
+    if ([val isKindOfClass:[NSNumber class]]) {
+        return [(NSNumber*)val boolValue] ? true : false;
+    }
+    return def;
+}
+
+static bool WriteFileUtf8(const fs::path& p, const std::string& content, std::string* errDetailOut = nullptr) {
+    try {
+        std::error_code ec;
+        if (p.has_parent_path()) {
+            fs::create_directories(p.parent_path(), ec);
+            if (ec) {
+                std::string d = "创建目录失败 (" + std::to_string(ec.value()) + ": " + ec.message() + ")";
+                if (errDetailOut) *errDetailOut = d;
+                LogError("FileIO", "写入失败 " + p.string() + " — " + d);
+                return false;
+            }
+        }
+        errno = 0;
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            std::string d = errno != 0 ? FormatErrno(errno) : "无法打开文件进行写入";
+            if (errDetailOut) *errDetailOut = d;
+            LogError("FileIO", "打开文件写入失败: " + p.string() + " (" + d + ")");
+            return false;
+        }
+        ofs.write(content.data(), (std::streamsize)content.size());
+        ofs.flush();
+        if (!ofs.good()) {
+            std::string d = errno != 0 ? FormatErrno(errno) : "写入数据流失败";
+            if (errDetailOut) *errDetailOut = d;
+            LogError("FileIO", "写入文件内容失败: " + p.string() + " (" + d + ")");
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (errDetailOut) *errDetailOut = e.what();
+        LogError("FileIO", "写入异常: " + p.string() + " (" + e.what() + ")");
+        return false;
+    } catch (...) {
+        if (errDetailOut) *errDetailOut = "未知写入异常";
+        LogError("FileIO", "写入发生未知异常: " + p.string());
+        return false;
+    }
 }
 
 static std::string RunCapture(const std::string& cmd, int* exitCodeOut = nullptr) {
     std::string output;
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) {
+        int e = errno;
+        LogError("Process", "popen 执行失败: " + cmd.substr(0, 160) + " (" + FormatErrno(e) + ")");
         if (exitCodeOut) *exitCodeOut = -1;
         return "";
     }
@@ -329,17 +629,8 @@ static std::string RunCapture(const std::string& cmd, int* exitCodeOut = nullptr
 }
 
 // ============================================================================
-// macOS Paths & Hosts Logic (13-Point Self-Test Compatible)
+// macOS Paths & Hosts Logic (26-Point Self-Test Compatible)
 // ============================================================================
-
-static fs::path GetHomeDir() {
-    const char* h = getenv("HOME");
-    return h ? fs::path(h) : fs::path("/tmp");
-}
-
-static fs::path GetUserSupportDir() {
-    return GetHomeDir() / "Library/Application Support/AdobeTools";
-}
 
 static fs::path GetCustomDomainsPath() {
     return GetUserSupportDir() / "adobe-domains.txt";
@@ -403,9 +694,41 @@ static std::vector<std::string> FilterDomainsForAiPluginMode(const std::vector<s
     return out;
 }
 
+static bool IsThirdPartyPluginOrAiAppPathMac(const std::string& lowerPath) {
+    static const char* kPluginDirs[] = {
+        "/plug-ins/", "/plugins/",
+        "/cep/extensions/", "/uxp/plugins/", "/uxp/extensions/",
+        "/presets/scripts/"
+    };
+    for (const char* d : kPluginDirs) {
+        if (lowerPath.find(d) != std::string::npos) return true;
+    }
+    static const char* kThirdPartyAiTokens[] = {
+        "pixcake", "像素蛋糕", "蛋糕",
+        "startai", "retouch4me", "topaz", "comfyui", "liblib",
+        "meitu", "xingtu", "imagenomic", "portraiture",
+        "nik collection", "aejuice", "motion bro", "mister horse",
+        "red giant", "maxon", "boris fx", "sapphire"
+    };
+    for (const char* tok : kThirdPartyAiTokens) {
+        if (lowerPath.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static bool IsMacBackgroundHelperApp(const std::string& appPath) {
     std::string low = ToLowerAscii(appPath);
-    if (low.find("/library/application support/adobe/") != std::string::npos) return true;
+    if (IsThirdPartyPluginOrAiAppPathMac(low)) return false;
+
+    static const char* kCheckerDirs[] = {
+        "/adobegcclient/", "/adobe desktop common/", "/creative cloud/",
+        "/adobe creative cloud/", "/creative cloud experience/", "/adobe sync/",
+        "/creative cloud libraries/", "/oobe/", "/adobearm/"
+    };
+    for (const char* d : kCheckerDirs) {
+        if (low.find(d) != std::string::npos) return true;
+    }
+
     std::string fn = ToLowerAscii(fs::path(appPath).filename().string());
     static const char* kHelpers[] = {
         "adobegcclient", "agsservice", "agmservice", "adobe desktop service",
@@ -892,17 +1215,25 @@ static fs::path GetUpdateConfigPath() {
 
 static UpdateConfig LoadUpdateConfig() {
     UpdateConfig cfg;
+    std::error_code ec;
     fs::path p = GetUpdateConfigPath();
-    if (!fs::exists(p)) return cfg;
+    if (!fs::exists(p, ec)) return cfg;
     std::string raw = ReadFileUtf8(p);
-    cfg.autoCheck = JsonGetBool(raw, "autoCheck", true);
-    cfg.ignoredVersion = JsonGetString(raw, "ignoredVersion");
-    cfg.lastChecked = JsonGetString(raw, "lastChecked");
-    std::string pm = ToLowerAscii(Trim(JsonGetString(raw, "proxyMode")));
-    if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
-    cfg.proxyId = JsonGetString(raw, "proxyId");
-    cfg.customProxyUrl = NormalizeProxyBaseUrl(JsonGetString(raw, "customProxyUrl"));
-    cfg.lastFastProxyId = JsonGetString(raw, "lastFastProxyId");
+    @autoreleasepool {
+        NSDictionary* dict = ParseJsonObjectDict(raw);
+        if (dict) {
+            cfg.autoCheck = JsonDictGetBool(dict, "autoCheck", true);
+            cfg.ignoredVersion = JsonDictGetString(dict, "ignoredVersion");
+            cfg.lastChecked = JsonDictGetString(dict, "lastChecked");
+            std::string pm = ToLowerAscii(Trim(JsonDictGetString(dict, "proxyMode")));
+            if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
+            cfg.proxyId = JsonDictGetString(dict, "proxyId");
+            cfg.customProxyUrl = NormalizeProxyBaseUrl(JsonDictGetString(dict, "customProxyUrl"));
+            cfg.lastFastProxyId = JsonDictGetString(dict, "lastFastProxyId");
+            return cfg;
+        }
+    }
+    LogWarn("Config", "解析 update-config.json 失败，使用默认配置: " + p.string());
     return cfg;
 }
 
@@ -1438,9 +1769,53 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
         !HasUncommentedDomainInHosts(sampleHosts, "0.0.0.0");
     check(acrHelperOk, "Camera Raw AI 模型缓存备份路径与 Hosts 阻塞检测逻辑正常");
 
+    // Check 25: Persistent Error Logger write, rotation & tail read
+    bool loggerOk = false;
+    {
+        std::error_code lec;
+        fs::path tmpDir = fs::temp_directory_path(lec) / ("zaka_errlog_test_" + std::to_string(getpid()));
+        fs::path tmpLog = tmpDir / "error.log";
+        fs::path tmpRot(tmpLog.string() + ".1");
+        fs::remove_all(tmpDir, lec);
+        bool w1 = WriteLogLineToPath(tmpLog, "ERROR", "SelfTest", "第一条测试错误\n含换行", 120);
+        bool w2 = WriteLogLineToPath(tmpLog, "WARN", "SelfTest", "第二条触发日志轮转的告警消息，超过阈值自动归档 .1", 120);
+        bool w3 = WriteLogLineToPath(tmpLog, "ERROR", "SelfTest", "轮转后的最新错误记录", 120);
+        std::string tail = ReadLogTailLines(tmpLog, 10);
+        loggerOk = w1 && w2 && w3 &&
+                   fs::exists(tmpRot, lec) &&
+                   tail.find("[ERROR]") != std::string::npos &&
+                   tail.find("轮转后的最新错误记录") != std::string::npos;
+        fs::remove_all(tmpDir, lec);
+    }
+    check(loggerOk, "持久化错误日志写入、自动轮转 (.1) 与尾部读取正常");
+
+    // Check 26: Strict NSJSONSerialization IPC & config parsing edge cases
+    bool jsonEdgeOk = false;
+    @autoreleasepool {
+        NSDictionary* d = ParseJsonObjectDict("{\"cmd\":\"setUpdateConfig\",\"proxyId\":null,\"customProxyUrl\":\"https://gh-proxy.com\",\"content\":\"a \\\"quoted\\\" line\\nline2\",\"autoCheck\":false}");
+        jsonEdgeOk = (d != nil) &&
+                     JsonDictGetString(d, "cmd") == "setUpdateConfig" &&
+                     JsonDictHasKey(d, "proxyId") &&
+                     JsonDictGetString(d, "proxyId") == "" &&
+                     JsonDictGetString(d, "customProxyUrl") == "https://gh-proxy.com" &&
+                     JsonDictGetString(d, "content") == "a \"quoted\" line\nline2" &&
+                     !JsonDictGetBool(d, "autoCheck", true);
+    }
+    check(jsonEdgeOk, "JSON 严格解析（null 字段 / 转义引号 / 布尔值）正常");
+
+    // Check 27: Third-party plugin / PixCake protection (must never be treated as Adobe checker or blocked)
+    bool pluginProtectOk =
+        IsThirdPartyPluginOrAiAppPathMac("/library/application support/adobe/cep/extensions/com.pixcake.ps/helper.app") &&
+        IsThirdPartyPluginOrAiAppPathMac("/applications/adobe photoshop 2025/plug-ins/pixcake/pixcakehelper.app") &&
+        IsThirdPartyPluginOrAiAppPathMac("/applications/像素蛋糕.app") &&
+        !IsMacBackgroundHelperApp("/Library/Application Support/Adobe/CEP/extensions/com.pixcake.ps/PixCakeHelper.app") &&
+        !IsMacBackgroundHelperApp("/Library/Application Support/Adobe/Plug-Ins/CC/PixCake/PixCake.app") &&
+        IsMacBackgroundHelperApp("/Library/Application Support/Adobe/AdobeGCClient/AdobeGCClient.app");
+    check(pluginProtectOk, "第三方插件目录/像素蛋糕防误伤保护正常");
+
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 24 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 27 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -1472,29 +1847,52 @@ static std::vector<std::string> FindAdobeApps(const std::vector<std::string>& ex
     std::error_code ec;
 
     auto scanDir = [&](const fs::path& dir, int depth) {
+        ec.clear();
         if (!fs::exists(dir, ec)) return;
-        for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
-             it != end; it.increment(ec)) {
+        fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec);
+        fs::recursive_directory_iterator end;
+        if (ec) {
+            LogWarn("Scanner", "扫描目录失败: " + dir.string() + " (" + ec.message() + ")");
+            ec.clear();
+            return;
+        }
+        while (it != end) {
             if (it.depth() > depth) {
                 it.disable_recursion_pending();
+                ec.clear();
+                it.increment(ec);
+                if (ec) ec.clear();
                 continue;
             }
             fs::path p = it->path();
+            std::string fullLower = ToLowerAscii(p.string());
+            if (fullLower.find(".zaka-disabled") != std::string::npos ||
+                IsThirdPartyPluginOrAiAppPathMac(fullLower + "/")) {
+                it.disable_recursion_pending();
+                ec.clear();
+                it.increment(ec);
+                if (ec) ec.clear();
+                continue;
+            }
             std::string fname = ToLowerAscii(p.filename().string());
             if (p.extension() == ".app") {
-                if (fname == "adobe tools.app") {
+                if (fname == "adobe tools.app" || IsThirdPartyPluginOrAiAppPathMac(fullLower)) {
                     it.disable_recursion_pending();
+                    ec.clear();
+                    it.increment(ec);
+                    if (ec) ec.clear();
                     continue;
                 }
-                std::string fullLower = ToLowerAscii(p.string());
-                if (fullLower.find(".zaka-disabled") == std::string::npos &&
-                    (fullLower.find("adobe") != std::string::npos ||
-                     fname.find("acrobat") != std::string::npos ||
-                     fname.find("creative cloud") != std::string::npos)) {
+                if (fullLower.find("adobe") != std::string::npos ||
+                    fname.find("acrobat") != std::string::npos ||
+                    fname.find("creative cloud") != std::string::npos) {
                     found.insert(p.string());
                 }
                 it.disable_recursion_pending();
             }
+            ec.clear();
+            it.increment(ec);
+            if (ec) ec.clear();
         }
     };
 
@@ -1672,10 +2070,14 @@ static int CountBlockedFirewallApps() {
     return count;
 }
 
-static bool RunPrivilegedShellScript(const std::string& shellScript, std::string* errOut = nullptr) {
-    fs::path tmpScript = GetUserSupportDir() / "run_privileged.sh";
-    if (!WriteFileUtf8(tmpScript, "#!/bin/bash\nset -e\n" + shellScript + "\n")) {
-        if (errOut) *errOut = "无法创建临时提权脚本";
+static bool RunPrivilegedShellScript(const std::string& shellScript, std::string* errOut = nullptr, std::string* outputOut = nullptr) {
+    if (outputOut) outputOut->clear();
+    fs::path tmpScript = GetUserSupportDir() / ("run_privileged_" + std::to_string(getpid()) + ".sh");
+    std::string ioErr;
+    if (!WriteFileUtf8(tmpScript, "#!/bin/bash\nset -e\n" + shellScript + "\n", &ioErr)) {
+        std::string msg = "无法创建临时提权脚本" + (ioErr.empty() ? "" : (" (" + ioErr + ")"));
+        if (errOut) *errOut = msg;
+        LogError("Privileged", msg);
         return false;
     }
     chmod(tmpScript.c_str(), 0700);
@@ -1694,8 +2096,12 @@ static bool RunPrivilegedShellScript(const std::string& shellScript, std::string
     std::string output = RunCapture(appleScript, &rc);
     std::error_code ec;
     fs::remove(tmpScript, ec);
+    if (outputOut) *outputOut = output;
     if (rc != 0) {
-        if (errOut) *errOut = Trim(output).empty() ? "管理员授权被取消或执行失败" : Trim(output);
+        std::string trimmed = Trim(output);
+        std::string msg = trimmed.empty() ? "管理员授权被取消或执行失败" : trimmed;
+        if (errOut) *errOut = msg;
+        LogError("Privileged", "提权脚本执行失败 (rc=" + std::to_string(rc) + "): " + msg);
         return false;
     }
     return true;
@@ -1776,15 +2182,19 @@ static bool TryAutoInstallToApplicationsAndRelaunch() {
     }
 
     const std::string dstApp = "/Applications/Adobe Tools.app";
+    const std::string stageApp = "/Applications/.Adobe Tools.app.installing";
     NSString* srcNs = [NSString stringWithUTF8String:bundlePath.c_str()];
     NSString* dstNs = [NSString stringWithUTF8String:dstApp.c_str()];
-    if (!srcNs || !dstNs) return false;
+    NSString* stageNs = [NSString stringWithUTF8String:stageApp.c_str()];
+    if (!srcNs || !dstNs || !stageNs) return false;
 
-    RunToolSync(@"/bin/rm", @[@"-rf", dstNs]);
-    bool copied = RunToolSync(@"/usr/bin/ditto", @[srcNs, dstNs]);
-    if (copied) {
-        RunToolSync(@"/usr/bin/xattr", @[@"-dr", @"com.apple.quarantine", dstNs]);
-        if (fs::exists(fs::path(dstApp) / "Contents/MacOS/Adobe Tools", ec)) {
+    RunToolSync(@"/bin/rm", @[@"-rf", stageNs]);
+    bool copied = RunToolSync(@"/usr/bin/ditto", @[srcNs, stageNs]);
+    if (copied && fs::exists(fs::path(stageApp) / "Contents/MacOS/Adobe Tools", ec)) {
+        RunToolSync(@"/usr/bin/xattr", @[@"-dr", @"com.apple.quarantine", stageNs]);
+        RunToolSync(@"/bin/rm", @[@"-rf", dstNs]);
+        bool swapped = RunToolSync(@"/bin/mv", @[stageNs, dstNs]);
+        if (swapped && fs::exists(fs::path(dstApp) / "Contents/MacOS/Adobe Tools", ec)) {
             WriteFileUtf8(guardFile, "1");
             WriteFileUtf8(marker, "1");
             @try {
@@ -1795,9 +2205,20 @@ static bool TryAutoInstallToApplicationsAndRelaunch() {
                 if ([openTask launchAndReturnError:&err]) {
                     return true;
                 }
-            } @catch (NSException*) {}
+                if (err && err.localizedDescription) {
+                    LogError("AutoInstall", "拉起 /Applications/Adobe Tools.app 失败: " + std::string([err.localizedDescription UTF8String]));
+                }
+            } @catch (NSException* ex) {
+                LogError("AutoInstall", "拉起 /Applications/Adobe Tools.app 抛出异常");
+            }
             fs::remove(marker, ec);
+        } else {
+            LogWarn("AutoInstall", "移动暂存应用包到 /Applications 失败，保留从镜像运行");
+            RunToolSync(@"/bin/rm", @[@"-rf", stageNs]);
         }
+    } else {
+        LogWarn("AutoInstall", "自动复制到 /Applications 失败（权限不足或空间不足），将在首次应用拦截时通过提权安装");
+        RunToolSync(@"/bin/rm", @[@"-rf", stageNs]);
     }
 
     g_runningFromEphemeral = true;
@@ -1810,6 +2231,7 @@ static bool TryAutoInstallToApplicationsAndRelaunch() {
 @property (strong, nonatomic) NSURLSession* activeDownloadSession;
 @property (strong, nonatomic) NSURLSessionDownloadTask* activeDownloadTask;
 @property (assign, nonatomic) double downloadStartTime;
+@property (assign, nonatomic) double lastProgressReportTime;
 - (void)setupMainMenu;
 - (void)startMacUpdateDownload;
 - (void)startMacDownloadAttemptAtIndex:(size_t)idx;
@@ -1826,18 +2248,22 @@ static void SendLogToUI(const std::string& tag, const std::string& text, bool hi
 
 static std::mutex g_updateMutex;
 static MacReleaseInfo g_cachedRelease;
+static std::string g_lastMacUpdateState = "idle";
+static std::string g_lastMacUpdateMsg;
+static UpdateConfig g_downloadConfigCache;
 static std::vector<GitHubProxyNode> g_activeMacProxyChain;
 static size_t g_activeMacProxyIdx = 0;
 static std::atomic<bool> g_updateBusy{false};
 static std::atomic<bool> g_updateCancel{false};
 static std::atomic<bool> g_speedTestBusy{false};
 
-static bool MacHttpGetSync(const std::string& urlStr, double timeoutSec, NSInteger& outStatus, std::string& outBody, std::string& outErr, bool githubApiHeaders = false) {
+static bool MacHttpGetSync(const std::string& urlStr, double timeoutSec, NSInteger& outStatus, std::string& outBody, std::string& outErr, bool githubApiHeaders = false, bool quietLog = false) {
     outStatus = 0;
     outBody.clear();
     outErr.clear();
     if (!IsAllowedMacUpdateUrl(urlStr) && urlStr.rfind("https://a.dove.isdumb.one/", 0) != 0) {
         outErr = "请求地址不受信任，已拒绝连接";
+        if (!quietLog) LogError("Network", outErr + ": " + urlStr);
         return false;
     }
     @autoreleasepool {
@@ -1845,6 +2271,7 @@ static bool MacHttpGetSync(const std::string& urlStr, double timeoutSec, NSInteg
         NSURL* url = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
         if (!url) {
             outErr = "无效的请求地址";
+            if (!quietLog) LogError("Network", outErr + ": " + urlStr);
             return false;
         }
         NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url
@@ -1873,16 +2300,21 @@ static bool MacHttpGetSync(const std::string& urlStr, double timeoutSec, NSInteg
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, waitNs)) != 0) {
             [task cancel];
             outErr = "请求超时";
+            if (!quietLog) LogError("Network", "GET 超时: " + urlStr);
             return false;
         }
         outStatus = statusCode;
         if (reqErr) {
             outErr = reqErr.localizedDescription ? std::string([reqErr.localizedDescription UTF8String]) : "网络请求失败";
+            if (!quietLog) LogError("Network", "GET 失败: " + urlStr + " (" + outErr + ", code=" + std::to_string((long)reqErr.code) + ")");
             return false;
         }
         if (respData && respData.length > 0) {
             size_t len = std::min<size_t>(respData.length, 4 * 1024 * 1024);
             outBody.assign((const char*)respData.bytes, len);
+        }
+        if (!quietLog && (statusCode < 200 || statusCode >= 300)) {
+            LogWarn("Network", "HTTP " + std::to_string((long)statusCode) + " <- " + urlStr);
         }
         return true;
     }
@@ -1896,7 +2328,7 @@ static ProxySpeedResult ProbeMacProxySync(const GitHubProxyNode& node, double ti
     auto t0 = std::chrono::steady_clock::now();
     NSInteger sc = 0;
     std::string body, err;
-    bool ok = MacHttpGetSync(probeUrl, timeoutSec, sc, body, err, false);
+    bool ok = MacHttpGetSync(probeUrl, timeoutSec, sc, body, err, false, true);
     auto t1 = std::chrono::steady_clock::now();
     r.elapsedMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     r.status = (int)sc;
@@ -1999,33 +2431,43 @@ static void SpawnSpeedTestProxiesMacAsync() {
     if (g_speedTestBusy.exchange(true)) return;
     PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":true,\"results\":[]}}");
     std::thread([]() {
-        std::string fastestId;
-        auto results = SpeedTestGitHubProxiesMacSync(true, &fastestId);
-        UpdateConfig cfg = LoadUpdateConfig();
-        std::ostringstream oss;
-        oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
-            << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
-            << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
-            << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
-            << "\"results\":[";
-        for (size_t i = 0; i < results.size(); ++i) {
-            const auto& r = results[i];
-            oss << "{\"id\":\"" << JsonEscape(r.id)
-                << "\",\"label\":\"" << JsonEscape(r.label)
-                << "\",\"ok\":" << (r.ok ? "true" : "false")
-                << ",\"elapsedMs\":" << r.elapsedMs
-                << ",\"status\":" << r.status
-                << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
-                << (i + 1 < results.size() ? "," : "");
+        ScopedAtomicReset guard(g_speedTestBusy);
+        try {
+            std::string fastestId;
+            auto results = SpeedTestGitHubProxiesMacSync(true, &fastestId);
+            UpdateConfig cfg = LoadUpdateConfig();
+            std::ostringstream oss;
+            oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
+                << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
+                << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
+                << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
+                << "\"results\":[";
+            for (size_t i = 0; i < results.size(); ++i) {
+                const auto& r = results[i];
+                oss << "{\"id\":\"" << JsonEscape(r.id)
+                    << "\",\"label\":\"" << JsonEscape(r.label)
+                    << "\",\"ok\":" << (r.ok ? "true" : "false")
+                    << ",\"elapsedMs\":" << r.elapsedMs
+                    << ",\"status\":" << r.status
+                    << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
+                    << (i + 1 < results.size() ? "," : "");
+            }
+            oss << "]}}";
+            PostJsonToUI(oss.str());
+            if (!fastestId.empty()) {
+                SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
+            } else {
+                SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
+            }
+        } catch (const std::exception& e) {
+            LogError("ProxySpeedTest", std::string("测速线程异常: ") + e.what());
+            PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,\"fastestId\":\"\",\"results\":[]}}");
+            SendLogToUI("ERROR", std::string("GitHub 加速节点测速异常：") + e.what(), false);
+        } catch (...) {
+            LogError("ProxySpeedTest", "测速线程发生未知异常");
+            PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,\"fastestId\":\"\",\"results\":[]}}");
+            SendLogToUI("ERROR", "GitHub 加速节点测速发生未知异常", false);
         }
-        oss << "]}}";
-        PostJsonToUI(oss.str());
-        if (!fastestId.empty()) {
-            SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
-        } else {
-            SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
-        }
-        g_speedTestBusy = false;
     }).detach();
 }
 
@@ -2035,6 +2477,11 @@ static void PostUpdateStateMac(
     const std::string& msg, const UpdateConfig& cfg,
     const std::string& proxyId = "", const std::string& proxyLabel = "")
 {
+    {
+        std::lock_guard<std::mutex> lock(g_updateMutex);
+        g_lastMacUpdateState = state;
+        g_lastMacUpdateMsg = msg;
+    }
     GitHubProxyNode disp = GetPrimaryDisplayProxy(cfg);
     std::string pid = proxyId.empty() ? disp.id : proxyId;
     std::string plabel = proxyLabel.empty() ? disp.label : proxyLabel;
@@ -2108,121 +2555,133 @@ static void CheckForUpdatesMacAsync(bool silent) {
     PostUpdateStateMac("checking", silent, emptyRel, 0, 0, 0, 0, "正在检查更新...", cfg);
 
     std::thread([silent]() {
-        UpdateConfig latestCfg = LoadUpdateConfig();
-        MacReleaseInfo rel;
-        NSInteger status = 0;
-        std::string body, err;
-        bool directOk = MacHttpGetSync(kDefaultUpdateApiUrl, 9.0, status, body, err, true);
-        bool gotRelease = false;
-        GitHubProxyNode usedProxy = GetPrimaryDisplayProxy(latestCfg);
+        ScopedAtomicReset guard(g_updateBusy);
+        try {
+            UpdateConfig latestCfg = LoadUpdateConfig();
+            MacReleaseInfo rel;
+            NSInteger status = 0;
+            std::string body, err;
+            bool directOk = MacHttpGetSync(kDefaultUpdateApiUrl, 9.0, status, body, err, true);
+            bool gotRelease = false;
+            GitHubProxyNode usedProxy = GetPrimaryDisplayProxy(latestCfg);
 
-        if (directOk) {
-            latestCfg.lastChecked = CurrentTimeIso();
-            SaveUpdateConfig(latestCfg);
-            if (status == 404) {
-                rel.version = kAppVersion;
-                PostUpdateStateMac("no_release", silent, rel, 0, 0, 0, 0,
-                                   std::string("当前版本 v") + kAppVersion, latestCfg);
-                g_updateBusy = false;
-                return;
-            }
-            if (status >= 200 && status < 300 && !body.empty()) {
-                @autoreleasepool {
-                    NSData* data = [NSData dataWithBytes:body.data() length:body.size()];
-                    NSError* jsonErr = nil;
-                    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
-                    if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {
-                        NSDictionary* dict = (NSDictionary*)obj;
-                        auto getStr = [&](NSString* k) -> std::string {
-                            id v = dict[k];
-                            return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : "";
-                        };
-                        rel.tagName = getStr(@"tag_name");
-                        rel.version = NormalizeVersionTag(rel.tagName);
-                        rel.releaseName = getStr(@"name");
-                        if (rel.releaseName.empty()) rel.releaseName = "Adobe Tools " + rel.tagName;
-                        rel.releaseUrl = getStr(@"html_url");
-                        if (rel.releaseUrl.empty()) rel.releaseUrl = kDefaultReleasesPageUrl;
-                        std::string pub = getStr(@"published_at");
-                        rel.publishedAt = pub.size() >= 10 ? pub.substr(0, 10) : pub;
-                        rel.notes = getStr(@"body");
+            if (directOk) {
+                latestCfg.lastChecked = CurrentTimeIso();
+                SaveUpdateConfig(latestCfg);
+                if (status == 404) {
+                    rel.version = kAppVersion;
+                    PostUpdateStateMac("no_release", silent, rel, 0, 0, 0, 0,
+                                       std::string("当前版本 v") + kAppVersion, latestCfg);
+                    return;
+                }
+                if (status >= 200 && status < 300 && !body.empty()) {
+                    @autoreleasepool {
+                        NSData* data = [NSData dataWithBytes:body.data() length:body.size()];
+                        NSError* jsonErr = nil;
+                        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
+                        if (!jsonErr && [obj isKindOfClass:[NSDictionary class]]) {
+                            NSDictionary* dict = (NSDictionary*)obj;
+                            auto getStr = [&](NSString* k) -> std::string {
+                                id v = dict[k];
+                                return [v isKindOfClass:[NSString class]] ? std::string([(NSString*)v UTF8String]) : "";
+                            };
+                            rel.tagName = getStr(@"tag_name");
+                            rel.version = NormalizeVersionTag(rel.tagName);
+                            rel.releaseName = getStr(@"name");
+                            if (rel.releaseName.empty()) rel.releaseName = "Adobe Tools " + rel.tagName;
+                            rel.releaseUrl = getStr(@"html_url");
+                            if (rel.releaseUrl.empty()) rel.releaseUrl = kDefaultReleasesPageUrl;
+                            std::string pub = getStr(@"published_at");
+                            rel.publishedAt = pub.size() >= 10 ? pub.substr(0, 10) : pub;
+                            rel.notes = getStr(@"body");
 
-                        NSArray* assets = [dict[@"assets"] isKindOfClass:[NSArray class]] ? dict[@"assets"] : @[];
-                        int bestScore = -1;
-                        for (id item in assets) {
-                            if (![item isKindOfClass:[NSDictionary class]]) continue;
-                            NSDictionary* a = (NSDictionary*)item;
-                            NSString* n = [a[@"name"] isKindOfClass:[NSString class]] ? a[@"name"] : @"";
-                            NSString* u = [a[@"browser_download_url"] isKindOfClass:[NSString class]] ? a[@"browser_download_url"] : @"";
-                            int64_t sz = [a[@"size"] isKindOfClass:[NSNumber class]] ? [a[@"size"] longLongValue] : 0;
-                            std::string name = [n UTF8String];
-                            std::string dlUrl = [u UTF8String];
-                            if (name.empty() || dlUrl.empty()) continue;
+                            NSArray* assets = [dict[@"assets"] isKindOfClass:[NSArray class]] ? dict[@"assets"] : @[];
+                            int bestScore = -1;
+                            for (id item in assets) {
+                                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                                NSDictionary* a = (NSDictionary*)item;
+                                NSString* n = [a[@"name"] isKindOfClass:[NSString class]] ? a[@"name"] : @"";
+                                NSString* u = [a[@"browser_download_url"] isKindOfClass:[NSString class]] ? a[@"browser_download_url"] : @"";
+                                int64_t sz = [a[@"size"] isKindOfClass:[NSNumber class]] ? [a[@"size"] longLongValue] : 0;
+                                std::string name = [n UTF8String];
+                                std::string dlUrl = [u UTF8String];
+                                if (name.empty() || dlUrl.empty()) continue;
 
-                            std::string low = ToLowerAscii(name);
-                            if (low == "sha256sums.txt" || low == "checksums.txt") {
-                                rel.checksumAssetUrl = dlUrl;
-                                continue;
-                            }
-                            if (EndsWithNoCase(name, ".dmg") || EndsWithNoCase(name, ".pkg")) {
-                                int score = EndsWithNoCase(name, ".pkg") ? 20 : 10;
-                                if (low.find("universal") != std::string::npos) score += 10;
-                                if (score > bestScore) {
-                                    bestScore = score;
-                                    rel.assetName = name;
-                                    rel.assetSize = sz;
-                                    rel.assetUrl = dlUrl;
+                                std::string low = ToLowerAscii(name);
+                                if (low == "sha256sums.txt" || low == "checksums.txt") {
+                                    rel.checksumAssetUrl = dlUrl;
+                                    continue;
+                                }
+                                if (EndsWithNoCase(name, ".dmg") || EndsWithNoCase(name, ".pkg")) {
+                                    int score = EndsWithNoCase(name, ".pkg") ? 20 : 10;
+                                    if (low.find("universal") != std::string::npos) score += 10;
+                                    if (score > bestScore) {
+                                        bestScore = score;
+                                        rel.assetName = name;
+                                        rel.assetSize = sz;
+                                        rel.assetUrl = dlUrl;
+                                    }
                                 }
                             }
+                            if (!rel.tagName.empty()) gotRelease = true;
+                        } else if (jsonErr) {
+                            LogError("Update", "解析 GitHub Release JSON 失败: " + std::string([jsonErr.localizedDescription UTF8String]));
                         }
-                        if (!rel.tagName.empty()) gotRelease = true;
                     }
                 }
             }
-        }
 
-        if (!gotRelease && latestCfg.proxyMode != "direct") {
-            GitHubProxyNode fbProxy;
-            if (FetchLatestReleaseMacViaProxyFallback(latestCfg, rel, fbProxy)) {
-                gotRelease = true;
-                usedProxy = fbProxy;
-                latestCfg.lastChecked = CurrentTimeIso();
-                if (latestCfg.proxyMode == "auto" && fbProxy.id != "custom" && fbProxy.id != "direct") {
-                    latestCfg.lastFastProxyId = fbProxy.id;
+            if (!gotRelease && latestCfg.proxyMode != "direct") {
+                GitHubProxyNode fbProxy;
+                if (FetchLatestReleaseMacViaProxyFallback(latestCfg, rel, fbProxy)) {
+                    gotRelease = true;
+                    usedProxy = fbProxy;
+                    latestCfg.lastChecked = CurrentTimeIso();
+                    if (latestCfg.proxyMode == "auto" && fbProxy.id != "custom" && fbProxy.id != "direct") {
+                        latestCfg.lastFastProxyId = fbProxy.id;
+                    }
+                    SaveUpdateConfig(latestCfg);
                 }
-                SaveUpdateConfig(latestCfg);
             }
-        }
 
-        if (!gotRelease) {
-            std::string errMsg;
-            if (directOk && (status == 403 || status == 429)) {
-                errMsg = "GitHub API 请求频率受限，可点击「测速」切换加速镜像或直接前往 Releases 页面";
-            } else if (directOk && (status < 200 || status >= 300)) {
-                errMsg = "检查更新失败（HTTP " + std::to_string((int)status) + "）";
+            if (!gotRelease) {
+                std::string errMsg;
+                if (directOk && (status == 403 || status == 429)) {
+                    errMsg = "GitHub API 请求频率受限，可点击「测速」切换加速镜像或直接前往 Releases 页面";
+                } else if (directOk && (status < 200 || status >= 300)) {
+                    errMsg = "检查更新失败（HTTP " + std::to_string((int)status) + "）";
+                } else {
+                    errMsg = err.empty() ? "检查更新失败，请点击「测速」切换 GitHub 加速代理重试" : ("检查更新失败：" + err);
+                }
+                LogError("Update", errMsg);
+                PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0, errMsg, latestCfg);
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_updateMutex);
+                g_cachedRelease = rel;
+            }
+
+            if (CompareSemVer(kAppVersion, rel.version) < 0) {
+                std::string msg = "发现新版本 v" + rel.version + "（当前 v" + kAppVersion + "）";
+                PostUpdateStateMac("available", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
+                SendLogToUI("OK", "自动更新检查：" + msg, false);
             } else {
-                errMsg = err.empty() ? "检查更新失败，请点击「测速」切换 GitHub 加速代理重试" : ("检查更新失败：" + err);
+                std::string msg = std::string("当前已是最新版本 v") + kAppVersion;
+                PostUpdateStateMac("up_to_date", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
+                if (!silent) SendLogToUI("INFO", "自动更新检查：" + msg, false);
             }
-            PostUpdateStateMac("error", silent, rel, 0, 0, 0, 0, errMsg, latestCfg);
-            g_updateBusy = false;
-            return;
+        } catch (const std::exception& e) {
+            std::string errMsg = std::string("检查更新时发生异常：") + e.what();
+            LogError("Update", errMsg);
+            PostUpdateStateMac("error", silent, MacReleaseInfo{}, 0, 0, 0, 0, errMsg, LoadUpdateConfig());
+            SendLogToUI("ERROR", errMsg, false);
+        } catch (...) {
+            LogError("Update", "检查更新时发生未知异常");
+            PostUpdateStateMac("error", silent, MacReleaseInfo{}, 0, 0, 0, 0, "检查更新时发生未知异常", LoadUpdateConfig());
+            SendLogToUI("ERROR", "检查更新时发生未知异常", false);
         }
-
-        {
-            std::lock_guard<std::mutex> lock(g_updateMutex);
-            g_cachedRelease = rel;
-        }
-
-        if (CompareSemVer(kAppVersion, rel.version) < 0) {
-            std::string msg = "发现新版本 v" + rel.version + "（当前 v" + kAppVersion + "）";
-            PostUpdateStateMac("available", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
-            SendLogToUI("OK", "自动更新检查：" + msg, false);
-        } else {
-            std::string msg = std::string("当前已是最新版本 v") + kAppVersion;
-            PostUpdateStateMac("up_to_date", silent, rel, 0, 0, 0, 0, msg, latestCfg, usedProxy.id, usedProxy.label);
-            if (!silent) SendLogToUI("INFO", "自动更新检查：" + msg, false);
-        }
-        g_updateBusy = false;
     }).detach();
 }
 
@@ -2238,11 +2697,23 @@ static void PostJsonToUI(const std::string& jsonUtf8) {
 }
 
 static void SendLogToUI(const std::string& tag, const std::string& text, bool highlight) {
+    std::string up = tag;
+    std::transform(up.begin(), up.end(), up.begin(), [](unsigned char c) { return (char)std::toupper(c); });
+    if (up == "ERROR" || up == "FAIL") {
+        LogError("UI-Log", text);
+    } else if (up == "WARN") {
+        LogWarn("UI-Log", text);
+    }
     std::ostringstream oss;
     oss << "{\"type\":\"log\",\"tag\":\"" << JsonEscape(tag)
         << "\",\"text\":\"" << JsonEscape(text)
         << "\",\"highlight\":" << (highlight ? "true" : "false") << "}";
     PostJsonToUI(oss.str());
+}
+
+static void NotifyWorkerBusyToUI() {
+    PostJsonToUI("{\"type\":\"busy\",\"message\":\"当前有其他任务正在执行，请稍候完成后再试\"}");
+    SendLogToUI("WARN", "当前有其他任务正在执行，请稍候完成后再试", false);
 }
 
 static void SendProgressToUI(int percent, const std::string& text) {
@@ -2263,11 +2734,12 @@ static std::string BuildStatusJsonPayload() {
     auto domains = GetAdobeDomains();
     size_t cloudCount = CountCloudDomainsCached();
     auto items = FindAdobeLaunchItems();
+    std::error_code ec;
     bool hostsOn = HostsHasBlock(ReadFileUtf8(GetSystemHostsPath()));
-    bool hostsBackup = fs::exists(GetStateDir() / "hosts.original");
+    bool hostsBackup = fs::exists(GetStateDir() / "hosts.original", ec);
     int fwBlocked = CountBlockedFirewallApps();
     int resolverCount = CountActiveMacResolvers();
-    bool guardEnabled = fs::exists(kGuardPlistPath);
+    bool guardEnabled = fs::exists(kGuardPlistPath, ec);
     bool installedInApps = IsInstalledInApplications(GetCurrentAppBundlePath());
 
     int totalLaunch = (int)items.size();
@@ -2315,6 +2787,8 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"svcDisabled\":" << disabledLaunch << ",";
     oss << "\"taskTotal\":0,\"taskDisabled\":0,";
     oss << "\"lastApplied\":\"" << JsonEscape(lastApplied) << "\",";
+    oss << "\"errorLogPath\":\"" << JsonEscape(GetErrorLogPath().string()) << "\",";
+    oss << "\"errorLogSize\":" << GetErrorLogFileSize() << ",";
     oss << "\"customDomainsText\":\"" << JsonEscape(customDomains) << "\",";
 
     oss << "\"extraPaths\":[";
@@ -2343,71 +2817,90 @@ static std::string BuildStatusJsonPayload() {
 
 static void SpawnRefreshAsync() {
     std::thread([]() {
-        PostJsonToUI(BuildStatusJsonPayload());
+        try {
+            PostJsonToUI(BuildStatusJsonPayload());
+        } catch (const std::exception& e) {
+            LogError("Refresh", std::string("状态刷新异常: ") + e.what());
+            SendLogToUI("ERROR", std::string("扫描系统状态时发生异常：") + e.what(), false);
+        } catch (...) {
+            LogError("Refresh", "状态刷新发生未知异常");
+            SendLogToUI("ERROR", "扫描系统状态时发生未知异常", false);
+        }
     }).detach();
 }
 
 static void SyncCloudDomainsMacAsync() {
-    if (g_workerBusy.exchange(true)) return;
+    if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
     SendLogToUI("STEP", "正在同步最新云端防弹窗域名库 (a-dove-is-dumb，仅限 Adobe 域名白名单)...", false);
     SendProgressToUI(40, "正在同步最新云端 Adobe 防弹窗域名库...");
 
     std::thread([]() {
-        UpdateConfig cfg = LoadUpdateConfig();
-        std::vector<std::pair<std::string, std::string>> sources;
-        if (cfg.proxyMode != "direct") {
-            auto chain = ResolveUpdateProxyChainMac(cfg, false);
-            int proxyAdded = 0;
-            for (const auto& p : chain) {
-                if (!p.baseUrl.empty()) {
-                    sources.push_back({"GitHub 加速 (" + p.label + ")", ApplyGitHubProxyUrl(kCloudBlocklistMirror, p.baseUrl)});
-                    if (++proxyAdded >= 3) break;
-                }
-            }
-        }
-        sources.push_back({"a.dove.isdumb.one", kCloudBlocklistPrimary});
-        sources.push_back({"GitHub 直连 (a-dove-is-dumb)", kCloudBlocklistMirror});
-
-        size_t syncedCount = 0;
-        std::string syncedSrc;
-        std::string lastErr = "无法连接云端防弹窗域名库";
-
-        for (const auto& src : sources) {
-            NSInteger statusCode = 0;
-            std::string body, reqErr;
-            if (MacHttpGetSync(src.second, 12.0, statusCode, body, reqErr, false) &&
-                statusCode >= 200 && statusCode < 300 && !body.empty()) {
-                std::set<std::string> parsed;
-                ParseCloudDomainsText(body, parsed);
-                if (parsed.size() >= 10) {
-                    std::ostringstream oss;
-                    oss << "# Adobe Tools Cloud Blocklist (" << src.first << ")\n";
-                    oss << "# Synced: " << CurrentTimeIso() << " | Count: " << parsed.size() << "\n";
-                    for (const auto& d : parsed) oss << d << "\n";
-                    if (WriteFileUtf8(GetCloudDomainsPath(), oss.str())) {
-                        syncedCount = parsed.size();
-                        syncedSrc = src.first;
-                        break;
+        ScopedAtomicReset guard(g_workerBusy);
+        try {
+            UpdateConfig cfg = LoadUpdateConfig();
+            std::vector<std::pair<std::string, std::string>> sources;
+            if (cfg.proxyMode != "direct") {
+                auto chain = ResolveUpdateProxyChainMac(cfg, false);
+                int proxyAdded = 0;
+                for (const auto& p : chain) {
+                    if (!p.baseUrl.empty()) {
+                        sources.push_back({"GitHub 加速 (" + p.label + ")", ApplyGitHubProxyUrl(kCloudBlocklistMirror, p.baseUrl)});
+                        if (++proxyAdded >= 3) break;
                     }
-                    lastErr = "无法写入本地缓存文件";
-                } else {
-                    lastErr = "云端返回的有效 Adobe 域名条数异常";
                 }
-            } else if (!reqErr.empty()) {
-                lastErr = reqErr;
             }
-        }
+            sources.push_back({"a.dove.isdumb.one", kCloudBlocklistPrimary});
+            sources.push_back({"GitHub 直连 (a-dove-is-dumb)", kCloudBlocklistMirror});
 
-        if (syncedCount > 0) {
-            SendProgressToUI(100, "云端防弹窗域名库同步完成");
-            SendLogToUI("DONE", "已从 " + syncedSrc + " 同步 " + std::to_string(syncedCount) + " 个 Adobe 动态防弹窗域名（请点「重新应用拦截」写入 hosts）", true);
-            PostJsonToUI("{\"type\":\"cloudDomainsSynced\",\"count\":" + std::to_string(syncedCount) + "}");
-        } else {
+            size_t syncedCount = 0;
+            std::string syncedSrc;
+            std::string lastErr = "无法连接云端防弹窗域名库";
+
+            for (const auto& src : sources) {
+                NSInteger statusCode = 0;
+                std::string body, reqErr;
+                if (MacHttpGetSync(src.second, 12.0, statusCode, body, reqErr, false) &&
+                    statusCode >= 200 && statusCode < 300 && !body.empty()) {
+                    std::set<std::string> parsed;
+                    ParseCloudDomainsText(body, parsed);
+                    if (parsed.size() >= 10) {
+                        std::ostringstream oss;
+                        oss << "# Adobe Tools Cloud Blocklist (" << src.first << ")\n";
+                        oss << "# Synced: " << CurrentTimeIso() << " | Count: " << parsed.size() << "\n";
+                        for (const auto& d : parsed) oss << d << "\n";
+                        std::string ioErr;
+                        if (WriteFileUtf8(GetCloudDomainsPath(), oss.str(), &ioErr)) {
+                            syncedCount = parsed.size();
+                            syncedSrc = src.first;
+                            break;
+                        }
+                        lastErr = "无法写入本地缓存文件" + (ioErr.empty() ? "" : (" (" + ioErr + ")"));
+                    } else {
+                        lastErr = "云端返回的有效 Adobe 域名条数异常";
+                    }
+                } else if (!reqErr.empty()) {
+                    lastErr = reqErr;
+                }
+            }
+
+            if (syncedCount > 0) {
+                SendProgressToUI(100, "云端防弹窗域名库同步完成");
+                SendLogToUI("DONE", "已从 " + syncedSrc + " 同步 " + std::to_string(syncedCount) + " 个 Adobe 动态防弹窗域名（请点「重新应用拦截」写入 hosts）", true);
+                PostJsonToUI("{\"type\":\"cloudDomainsSynced\",\"count\":" + std::to_string(syncedCount) + "}");
+            } else {
+                SendProgressToUI(0, "同步失败");
+                SendLogToUI("ERROR", "同步云端防弹窗域名库失败：" + lastErr, false);
+            }
+        } catch (const std::exception& e) {
+            LogError("CloudSync", std::string("云端域名同步异常: ") + e.what());
             SendProgressToUI(0, "同步失败");
-            SendLogToUI("WARN", "同步云端防弹窗域名库失败：" + lastErr, false);
+            SendLogToUI("ERROR", std::string("同步云端防弹窗域名库发生异常：") + e.what(), false);
+        } catch (...) {
+            LogError("CloudSync", "云端域名同步发生未知异常");
+            SendProgressToUI(0, "同步失败");
+            SendLogToUI("ERROR", "同步云端防弹窗域名库发生未知异常", false);
         }
         PostJsonToUI(BuildStatusJsonPayload());
-        g_workerBusy = false;
     }).detach();
 }
 
@@ -2461,7 +2954,9 @@ static void RunMacAcrModelRepairCore(
             if (logFn) logFn("OK", "已将旧 ModelZoo 模型缓存安全备份至：" + backupPath.string() + "（可随时改回原名恢复）", false);
         } else {
             if (progFn) progFn(0, "ModelZoo 备份失败");
-            if (logFn) logFn("FAIL", "无法重命名 ModelZoo：" + modelZoo.string(), false);
+            std::string errMsg = "无法重命名 ModelZoo：" + modelZoo.string() + " (" + ec.message() + ")";
+            LogError("ACR", errMsg);
+            if (logFn) logFn("FAIL", errMsg, false);
             return;
         }
     } else {
@@ -2498,55 +2993,100 @@ static void RunMacAcrModelRepairCore(
         if (logFn) logFn("OK", "/etc/hosts 未屏蔽 Camera Raw 模型下载域名", false);
     }
 
+    RunCapture("/usr/bin/dscacheutil -flushcache 2>/dev/null || true");
     if (progFn) progFn(100, "Camera Raw AI 模型修复准备就绪！");
     if (logFn) {
         logFn("DONE", "修复完成！下一步：① 确保处于「AI 插件兼容」或未断网状态（国内直连超时建议配合稳定代理）；② 重启 PS 打开 RAW 图进入 Camera Raw；③ 点右上角「...」→「AI 模型下载...」（若卡 99% 可反复点暂停/继续）。", true);
     }
 }
 
+static int ReportPrivilegedScriptDiagnostics(const std::string& output, const std::string& module) {
+    int errCount = 0;
+    std::istringstream iss(output);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string t = Trim(line);
+        if (t.rfind("ZAKA_ERR:", 0) == 0) {
+            std::string msg = Trim(t.substr(9));
+            if (!msg.empty()) {
+                errCount++;
+                LogError(module, msg);
+                SendLogToUI("ERROR", msg, false);
+            }
+        } else if (t.rfind("ZAKA_WARN:", 0) == 0) {
+            std::string msg = Trim(t.substr(10));
+            if (!msg.empty()) {
+                LogWarn(module, msg);
+                SendLogToUI("WARN", msg, false);
+            }
+        }
+    }
+    return errCount;
+}
+
 static void ExecuteMacAcrModelRepair() {
-    if (g_workerBusy.exchange(true)) return;
+    if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
     std::thread([]() {
-        RunMacAcrModelRepairCore(SendLogToUI, SendProgressToUI);
+        ScopedAtomicReset guard(g_workerBusy);
+        try {
+            RunMacAcrModelRepairCore(SendLogToUI, SendProgressToUI);
+        } catch (const std::exception& e) {
+            LogError("ACR", std::string("ACR 模型修复异常: ") + e.what());
+            SendLogToUI("ERROR", std::string("Camera Raw 模型修复异常：") + e.what(), false);
+        } catch (...) {
+            LogError("ACR", "ACR 模型修复发生未知异常");
+            SendLogToUI("ERROR", "Camera Raw 模型修复发生未知异常", false);
+        }
         PostJsonToUI(BuildStatusJsonPayload());
-        g_workerBusy = false;
     }).detach();
 }
 
 static void ExecuteMacNetworkRepair() {
-    if (g_workerBusy.exchange(true)) return;
+    if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
     std::thread([]() {
-        SendProgressToUI(25, "正在执行 macOS 网络急救与 DNS 残留清理...");
-        SendLogToUI("STEP", "开始执行 macOS 网络诊断与一键急救", false);
+        ScopedAtomicReset guard(g_workerBusy);
+        try {
+            SendProgressToUI(25, "正在执行 macOS 网络急救与 DNS 残留清理...");
+            SendLogToUI("STEP", "开始执行 macOS 网络诊断与一键急救", false);
 
-        std::ostringstream sh;
-        sh << "set +e\n";
-        for (const auto& rd : kMacResolverDomains) {
-            std::string rp = "/etc/resolver/" + rd;
-            sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
-        }
-        sh << "if ! grep -q '127.0.0.1.*localhost' /etc/hosts 2>/dev/null; then printf '127.0.0.1 localhost\\n::1 localhost\\n' >> /etc/hosts; fi\n";
-        sh << "chmod 644 /etc/hosts\n";
-        sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp '/Applications/Adobe Tools.app' >/dev/null 2>&1 || true\n";
-        sh << "dscacheutil -flushcache 2>/dev/null || true\n";
-        sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
+            std::ostringstream sh;
+            sh << "set +e\n";
+            for (const auto& rd : kMacResolverDomains) {
+                std::string rp = "/etc/resolver/" + rd;
+                sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << " || echo 'ZAKA_WARN:清理 /etc/resolver/" << rd << " 失败'; fi\n";
+            }
+            sh << "if ! grep -q '127.0.0.1.*localhost' /etc/hosts 2>/dev/null; then printf '127.0.0.1 localhost\\n::1 localhost\\n' >> /etc/hosts || echo 'ZAKA_ERR:修复 /etc/hosts localhost 条目失败'; fi\n";
+            sh << "chmod 644 /etc/hosts || echo 'ZAKA_WARN:设置 /etc/hosts 权限失败'\n";
+            sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp '/Applications/Adobe Tools.app' >/dev/null 2>&1 || true\n";
+            sh << "dscacheutil -flushcache 2>/dev/null || true\n";
+            sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
 
-        std::string err;
-        bool ok = RunPrivilegedShellScript(sh.str(), &err);
-        if (ok) {
-            SendProgressToUI(100, "macOS 网络急救完成！");
-            SendLogToUI("DONE", "已清理旧版 /etc/resolver 残留、检查 /etc/hosts 完整性并刷新系统 DNS。如使用 PS/PR AI 插件提示无网络，请切换到「AI 插件兼容模式」再点应用。", true);
-        } else {
-            SendProgressToUI(0, "急救取消");
-            SendLogToUI("WARN", "网络急救取消或失败：" + err, false);
+            std::string err, out;
+            bool ok = RunPrivilegedShellScript(sh.str(), &err, &out);
+            int scriptErrs = ReportPrivilegedScriptDiagnostics(out, "NetworkRepair");
+            if (ok && scriptErrs == 0) {
+                SendProgressToUI(100, "macOS 网络急救完成！");
+                SendLogToUI("DONE", "已清理旧版 /etc/resolver 残留、检查 /etc/hosts 完整性并刷新系统 DNS。如使用 PS/PR AI 插件提示无网络，请切换到「AI 插件兼容模式」再点应用。", true);
+            } else if (ok) {
+                SendProgressToUI(100, "网络急救完成（部分步骤有报错）");
+                SendLogToUI("WARN", "网络急救已执行，但有 " + std::to_string(scriptErrs) + " 项异常，请查看错误日志。", false);
+            } else {
+                SendProgressToUI(0, "急救取消");
+                SendLogToUI("WARN", "网络急救取消或失败：" + err, false);
+            }
+        } catch (const std::exception& e) {
+            LogError("NetworkRepair", std::string("网络急救异常: ") + e.what());
+            SendLogToUI("ERROR", std::string("网络急救发生异常：") + e.what(), false);
+        } catch (...) {
+            LogError("NetworkRepair", "网络急救发生未知异常");
+            SendLogToUI("ERROR", "网络急救发生未知异常", false);
         }
         PostJsonToUI(BuildStatusJsonPayload());
-        g_workerBusy = false;
     }).detach();
 }
 
 static void ExecuteMacApply(bool skipHosts, bool skipServices, bool aiPluginMode) {
-    if (g_workerBusy.exchange(true)) return;
+    if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
     SaveAiPluginMode(aiPluginMode);
     std::vector<std::string> extraCopy;
     {
@@ -2555,251 +3095,289 @@ static void ExecuteMacApply(bool skipHosts, bool skipServices, bool aiPluginMode
     }
 
     std::thread([extraCopy, skipHosts, skipServices, aiPluginMode]() {
-        SendProgressToUI(15, "正在准备 macOS 安全断网与防弹窗拦截（请在弹窗中输入管理员密码）...");
-        SendLogToUI("STEP", aiPluginMode
-            ? "开始执行 macOS 防弹窗拦截（AI 插件兼容模式：放行 PS/PR 主程序与 AI 服务根域）"
-            : "开始执行 macOS 彻底断网拦截（hosts + 防火墙 + AGS 锁定 + 温和开机守护）", false);
+        ScopedAtomicReset guard(g_workerBusy);
+        fs::path stagedHosts = GetUserSupportDir() / ("staged_hosts_" + std::to_string(getpid()) + ".tmp");
+        fs::path stagedBlock = GetUserSupportDir() / ("staged_hosts_block_" + std::to_string(getpid()) + ".tmp");
+        std::error_code cleanEc;
+        try {
+            SendProgressToUI(15, "正在准备 macOS 安全断网与防弹窗拦截（请在弹窗中输入管理员密码）...");
+            SendLogToUI("STEP", aiPluginMode
+                ? "开始执行 macOS 防弹窗拦截（AI 插件兼容模式：放行 PS/PR 主程序与 AI 服务根域）"
+                : "开始执行 macOS 彻底断网拦截（hosts + 防火墙 + AGS 锁定 + 温和开机守护）", false);
 
-        auto apps = FindAdobeApps(extraCopy);
-        auto domains = GetAdobeDomains();
-        if (aiPluginMode) {
-            domains = FilterDomainsForAiPluginMode(domains);
-        }
-        std::string userHome = GetHomeDir().string();
-        std::string curBundle = GetCurrentAppBundlePath();
-        bool needRootInstall = !curBundle.empty() && !IsInstalledInApplications(curBundle) &&
-                               (IsEphemeralBundlePath(curBundle) || !fs::exists("/Applications/Adobe Tools.app"));
-
-        fs::path stagedHosts = GetUserSupportDir() / "staged_hosts.tmp";
-        fs::path stagedBlock = GetUserSupportDir() / "staged_hosts_block.tmp";
-        if (!skipHosts) {
-            std::string updatedHosts = ApplyHostsToString(ReadFileUtf8(GetSystemHostsPath()), domains);
-            WriteFileUtf8(stagedHosts, updatedHosts);
-            WriteFileUtf8(stagedBlock, BuildHostsBlock(domains));
-        }
-
-        std::ostringstream sh;
-        sh << "set +e\n";
-        sh << "USER_HOME=" << ShellSingleQuote(userHome) << "\n";
-        sh << "CONSOLE_UID=\"$(stat -f '%u' /dev/console 2>/dev/null || true)\"\n";
-        sh << "mkdir -p /usr/local/var/zaka-adobe-block\n";
-        sh << "chmod 755 /usr/local/var/zaka-adobe-block\n";
-
-        // Auto-heal: remove any v2.2.1 /etc/resolver files added by Adobe Tools (avoids macOS mDNSResponder/VPN conflicts)
-        for (const auto& rd : kMacResolverDomains) {
-            std::string rp = "/etc/resolver/" + rd;
-            sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
-        }
-
-        if (needRootInstall) {
-            sh << "rm -rf '/Applications/Adobe Tools.app' 2>/dev/null || true\n";
-            sh << "ditto " << ShellSingleQuote(curBundle) << " '/Applications/Adobe Tools.app' 2>/dev/null || true\n";
-            sh << "xattr -dr com.apple.quarantine '/Applications/Adobe Tools.app' 2>/dev/null || true\n";
-        }
-
-        if (!skipHosts) {
-            sh << "if [ ! -f /usr/local/var/zaka-adobe-block/hosts.original ]; then cp /etc/hosts /usr/local/var/zaka-adobe-block/hosts.original; fi\n";
-            sh << "cp " << ShellSingleQuote(stagedHosts.string()) << " /etc/hosts\n";
-            sh << "chmod 644 /etc/hosts\n";
-            sh << "cp " << ShellSingleQuote(stagedBlock.string()) << " /usr/local/var/zaka-adobe-block/hosts.block\n";
-            sh << "chmod 644 /usr/local/var/zaka-adobe-block/hosts.block\n";
-            sh << "dscacheutil -flushcache 2>/dev/null || true\n";
-            sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
-        } else {
-            sh << "rm -f /usr/local/var/zaka-adobe-block/hosts.block\n";
-        }
-
-        // In AI Plugin Mode, unblock main creative .app bundles and only block background helpers
-        int blockedCount = 0;
-        for (const auto& app : apps) {
-            if (aiPluginMode && !IsMacBackgroundHelperApp(app)) {
-                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --remove " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-            } else {
-                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --add " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --blockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-                blockedCount++;
+            auto apps = FindAdobeApps(extraCopy);
+            auto domains = GetAdobeDomains();
+            if (aiPluginMode) {
+                domains = FilterDomainsForAiPluginMode(domains);
             }
-        }
-        sh << "echo " << blockedCount << " > /usr/local/var/zaka-adobe-block/fw_count.txt\n";
-        sh << "chmod 644 /usr/local/var/zaka-adobe-block/fw_count.txt\n";
+            std::string userHome = GetHomeDir().string();
+            std::string curBundle = GetCurrentAppBundlePath();
+            std::error_code appEc;
+            bool needRootInstall = !curBundle.empty() && !IsInstalledInApplications(curBundle) &&
+                                   (IsEphemeralBundlePath(curBundle) || !fs::exists("/Applications/Adobe Tools.app", appEc));
 
-        if (!skipServices) {
-            sh << "touch /usr/local/var/zaka-adobe-block/guard_services.flag\n";
-            sh << "disable_dir() {\n"
-               << "  local p=\"$1\"\n"
-               << "  local bak=\"${p}.zaka-disabled\"\n"
-               << "  local parent\n"
-               << "  parent=\"$(dirname \"$p\")\"\n"
-               << "  [ -d \"$parent\" ] || return 0\n"
-               << "  chflags -R nouchg \"$p\" 2>/dev/null || true\n"
-               << "  chmod 755 \"$p\" 2>/dev/null || true\n"
-               << "  if [ -e \"$p\" ] && [ ! -e \"$bak\" ]; then\n"
-               << "    if [ -d \"$p\" ] && [ -z \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
-               << "      :\n"
-               << "    else\n"
-               << "      mv \"$p\" \"$bak\" 2>/dev/null || true\n"
-               << "    fi\n"
-               << "  elif [ -e \"$p\" ] && [ -e \"$bak\" ]; then\n"
-               << "    rm -rf \"$p\" 2>/dev/null || true\n"
-               << "  fi\n"
-               << "  mkdir -p \"$p\" 2>/dev/null || true\n"
-               << "  chmod 000 \"$p\" 2>/dev/null || true\n"
-               << "  chflags uchg \"$p\" 2>/dev/null || true\n"
-               << "}\n";
-
-            sh << "disable_file() {\n"
-               << "  local p=\"$1\"\n"
-               << "  local bak=\"${p}.zaka-disabled\"\n"
-               << "  [ -e \"$p\" ] || return 0\n"
-               << "  chflags nouchg \"$p\" 2>/dev/null || true\n"
-               << "  if [ ! -e \"$bak\" ]; then mv \"$p\" \"$bak\" 2>/dev/null || true; else rm -f \"$p\" 2>/dev/null || true; fi\n"
-               << "}\n";
-
-            sh << "shopt -s nullglob nocaseglob\n";
-            std::vector<std::string> dirs = {
-                "/Library/LaunchAgents",
-                "/Library/LaunchDaemons",
-                (GetHomeDir() / "Library/LaunchAgents").string()
-            };
-            for (const auto& d : dirs) {
-                sh << "for f in " << ShellSingleQuote(d) << "/*adobe*.plist; do\n"
-                   << "  base=\"$(basename \"$f\")\"\n"
-                   << "  case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
-                   << "  launchctl bootout system \"$f\" >/dev/null 2>&1 || true\n"
-                   << "  if [ -n \"$CONSOLE_UID\" ]; then launchctl bootout \"gui/$CONSOLE_UID\" \"$f\" >/dev/null 2>&1 || true; fi\n"
-                   << "  launchctl unload -w \"$f\" >/dev/null 2>&1 || true\n"
-                   << "  mv \"$f\" \"$f.zaka-disabled\" 2>/dev/null || true\n"
-                   << "done\n";
+            if (!skipHosts) {
+                std::string updatedHosts = ApplyHostsToString(ReadFileUtf8(GetSystemHostsPath()), domains);
+                std::string ioErr;
+                if (!WriteFileUtf8(stagedHosts, updatedHosts, &ioErr) ||
+                    !WriteFileUtf8(stagedBlock, BuildHostsBlock(domains), &ioErr)) {
+                    SendProgressToUI(0, "准备 hosts 暂存文件失败");
+                    SendLogToUI("ERROR", "写入 hosts 暂存文件失败，已中止操作：" + ioErr, false);
+                    fs::remove(stagedHosts, cleanEc);
+                    fs::remove(stagedBlock, cleanEc);
+                    PostJsonToUI(BuildStatusJsonPayload());
+                    return;
+                }
             }
-            sh << "shopt -u nocaseglob\n";
 
-            for (const auto& proc : kAdobeProcesses) {
-                sh << "pkill -9 -x " << ShellSingleQuote(proc) << " >/dev/null 2>&1 || true\n";
+            std::ostringstream sh;
+            sh << "set +e\n";
+            sh << "USER_HOME=" << ShellSingleQuote(userHome) << "\n";
+            sh << "CONSOLE_UID=\"$(stat -f '%u' /dev/console 2>/dev/null || true)\"\n";
+            sh << "mkdir -p /usr/local/var/zaka-adobe-block || echo 'ZAKA_ERR:创建 /usr/local/var/zaka-adobe-block 失败'\n";
+            sh << "chmod 755 /usr/local/var/zaka-adobe-block 2>/dev/null || true\n";
+
+            // Auto-heal: remove any v2.2.1 /etc/resolver files added by Adobe Tools (avoids macOS mDNSResponder/VPN conflicts)
+            for (const auto& rd : kMacResolverDomains) {
+                std::string rp = "/etc/resolver/" + rd;
+                sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
             }
-            sh << "pkill -9 -f '/Library/Application Support/Adobe/AdobeGCClient' >/dev/null 2>&1 || true\n";
-            sh << "pkill -9 -f '/Library/Application Support/Adobe/Adobe Desktop Common/AGS' >/dev/null 2>&1 || true\n";
 
-            sh << "disable_dir '/Library/Application Support/Adobe/AdobeGCClient'\n";
-            sh << "disable_dir '/Library/Application Support/Adobe/Adobe Desktop Common/AGS'\n";
-            sh << "disable_dir '/Users/Shared/AdobeGCData'\n";
-            sh << "disable_dir '/Users/Shared/Adobe/AdobeGCData'\n";
-            sh << "disable_dir \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"\n";
-            sh << "disable_file '/Library/Preferences/com.adobe.ags.plist'\n";
-            sh << "disable_file \"$USER_HOME/Library/Preferences/com.adobe.ags.plist\"\n";
-
-            sh << "shopt -s nullglob\n";
-            sh << "for h in /Library/PrivilegedHelperTools/com.adobe.*; do\n"
-               << "  chflags nouchg \"$h\" 2>/dev/null || true\n"
-               << "  chmod 000 \"$h\" 2>/dev/null || true\n"
-               << "done\n";
-        } else {
-            sh << "rm -f /usr/local/var/zaka-adobe-block/guard_services.flag\n";
-        }
-
-        // Write gentle boot guardian (NO WatchPaths on /etc/hosts to prevent VPN/SwitchHosts DNS loops)
-        sh << "cat <<'ZAKA_GUARD_HEAD' > /usr/local/var/zaka-adobe-block/guard.sh\n"
-           << "#!/bin/bash\n"
-           << "set +e\n"
-           << "ZAKA_GUARD_HEAD\n";
-        sh << "printf 'USER_HOME=%s\\n' " << ShellSingleQuote(ShellSingleQuote(userHome)) << " >> /usr/local/var/zaka-adobe-block/guard.sh\n";
-        sh << "cat <<'ZAKA_GUARD_BODY' >> /usr/local/var/zaka-adobe-block/guard.sh\n"
-           << "CONSOLE_UID=\"$(stat -f '%u' /dev/console 2>/dev/null || true)\"\n"
-           << "if [ -f /usr/local/var/zaka-adobe-block/hosts.block ]; then\n"
-           << "  if ! grep -q '# >>> Zaka Adobe Block BEGIN >>>' /etc/hosts 2>/dev/null; then\n"
-           << "    printf '\\n' >> /etc/hosts\n"
-           << "    cat /usr/local/var/zaka-adobe-block/hosts.block >> /etc/hosts\n"
-           << "    chmod 644 /etc/hosts\n"
-           << "    dscacheutil -flushcache 2>/dev/null || true\n"
-           << "  fi\n"
-           << "fi\n"
-           << "if [ -f /usr/local/var/zaka-adobe-block/guard_services.flag ]; then\n"
-           << "  shopt -s nullglob nocaseglob\n"
-           << "  for d in /Library/LaunchAgents /Library/LaunchDaemons \"$USER_HOME/Library/LaunchAgents\"; do\n"
-           << "    [ -d \"$d\" ] || continue\n"
-           << "    for f in \"$d\"/*adobe*.plist; do\n"
-           << "      base=\"$(basename \"$f\")\"\n"
-           << "      case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
-           << "      launchctl bootout system \"$f\" >/dev/null 2>&1 || true\n"
-           << "      [ -n \"$CONSOLE_UID\" ] && launchctl bootout \"gui/$CONSOLE_UID\" \"$f\" >/dev/null 2>&1 || true\n"
-           << "      launchctl unload -w \"$f\" >/dev/null 2>&1 || true\n"
-           << "      mv \"$f\" \"$f.zaka-disabled\" 2>/dev/null || true\n"
-           << "    done\n"
-           << "  done\n"
-           << "  shopt -u nocaseglob\n"
-           << "  for proc in AdobeGCClient AGSService AGMService agshelper AdobeCRDaemon; do\n"
-           << "    pkill -9 -x \"$proc\" >/dev/null 2>&1 || true\n"
-           << "  done\n"
-           << "  for p in '/Library/Application Support/Adobe/AdobeGCClient' '/Library/Application Support/Adobe/Adobe Desktop Common/AGS' '/Users/Shared/AdobeGCData' '/Users/Shared/Adobe/AdobeGCData' \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"; do\n"
-           << "    parent=\"$(dirname \"$p\")\"\n"
-           << "    [ -d \"$parent\" ] || continue\n"
-           << "    bak=\"${p}.zaka-disabled\"\n"
-           << "    if [ ! -d \"$p\" ] || [ -n \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
-           << "      chflags -R nouchg \"$p\" 2>/dev/null || true\n"
-           << "      chmod 755 \"$p\" 2>/dev/null || true\n"
-           << "      if [ -e \"$p\" ] && [ ! -e \"$bak\" ]; then mv \"$p\" \"$bak\" 2>/dev/null || true; else rm -rf \"$p\" 2>/dev/null || true; fi\n"
-           << "      mkdir -p \"$p\" 2>/dev/null || true\n"
-           << "      chmod 000 \"$p\" 2>/dev/null || true\n"
-           << "      chflags uchg \"$p\" 2>/dev/null || true\n"
-           << "    fi\n"
-           << "  done\n"
-           << "fi\n"
-           << "ZAKA_GUARD_BODY\n";
-        sh << "chown root:wheel /usr/local/var/zaka-adobe-block/guard.sh\n";
-        sh << "chmod 755 /usr/local/var/zaka-adobe-block/guard.sh\n";
-
-        sh << "cat <<'ZAKA_PLIST_EOF' > " << ShellSingleQuote(kGuardPlistPath) << "\n"
-           << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-           << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-           << "<plist version=\"1.0\">\n"
-           << "<dict>\n"
-           << "  <key>Label</key>\n"
-           << "  <string>com.rita.adobetools.guard</string>\n"
-           << "  <key>ProgramArguments</key>\n"
-           << "  <array>\n"
-           << "    <string>/bin/bash</string>\n"
-           << "    <string>/usr/local/var/zaka-adobe-block/guard.sh</string>\n"
-           << "  </array>\n"
-           << "  <key>RunAtLoad</key>\n"
-           << "  <true/>\n"
-           << "  <key>StartInterval</key>\n"
-           << "  <integer>300</integer>\n"
-           << "</dict>\n"
-           << "</plist>\n"
-           << "ZAKA_PLIST_EOF\n";
-        sh << "chown root:wheel " << ShellSingleQuote(kGuardPlistPath) << "\n";
-        sh << "chmod 644 " << ShellSingleQuote(kGuardPlistPath) << "\n";
-        sh << "launchctl bootout system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
-        sh << "launchctl bootstrap system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || launchctl load -w " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
-
-        sh << "date '+%Y-%m-%d %H:%M:%S' > /usr/local/var/zaka-adobe-block/last_applied.txt\n";
-        sh << "chmod 644 /usr/local/var/zaka-adobe-block/last_applied.txt\n";
-
-        SendProgressToUI(55, "等待 macOS 管理员授权执行...");
-        std::string err;
-        bool ok = RunPrivilegedShellScript(sh.str(), &err);
-        std::error_code ec;
-        fs::remove(stagedHosts, ec);
-        fs::remove(stagedBlock, ec);
-
-        if (ok) {
-            SendProgressToUI(100, "macOS 断网与防弹窗拦截已生效！");
-            std::string doneMsg = "搞定！已完成 " + std::to_string(domains.size()) + " 条域名 hosts 屏蔽、AdobeGCClient/AGS 锁定及开机守护（未改动系统 DNS，不影响正常上网）。请重启正在运行的 Adobe 软件。";
             if (needRootInstall) {
-                doneMsg += " 同时已将 Adobe Tools 永久安装至「应用程序 (/Applications)」。";
+                sh << "rm -rf '/Applications/.Adobe Tools.app.installing' 2>/dev/null || true\n";
+                sh << "if ditto " << ShellSingleQuote(curBundle) << " '/Applications/.Adobe Tools.app.installing' 2>/dev/null; then\n"
+                   << "  xattr -dr com.apple.quarantine '/Applications/.Adobe Tools.app.installing' 2>/dev/null || true\n"
+                   << "  rm -rf '/Applications/Adobe Tools.app' 2>/dev/null || true\n"
+                   << "  mv '/Applications/.Adobe Tools.app.installing' '/Applications/Adobe Tools.app' || echo 'ZAKA_WARN:安装至 /Applications 失败'\n"
+                   << "else\n"
+                   << "  rm -rf '/Applications/.Adobe Tools.app.installing' 2>/dev/null || true\n"
+                   << "  echo 'ZAKA_WARN:复制应用到 /Applications 失败'\n"
+                   << "fi\n";
             }
-            SendLogToUI("DONE", doneMsg, true);
-        } else {
-            SendProgressToUI(0, "操作未完成");
-            SendLogToUI("WARN", "执行取消或失败：" + err, false);
+
+            if (!skipHosts) {
+                sh << "if [ ! -f /usr/local/var/zaka-adobe-block/hosts.original ]; then cp /etc/hosts /usr/local/var/zaka-adobe-block/hosts.original || echo 'ZAKA_WARN:备份原始 /etc/hosts 失败'; fi\n";
+                sh << "cp " << ShellSingleQuote(stagedHosts.string()) << " /etc/hosts || echo 'ZAKA_ERR:写入 /etc/hosts 失败'\n";
+                sh << "chmod 644 /etc/hosts 2>/dev/null || true\n";
+                sh << "cp " << ShellSingleQuote(stagedBlock.string()) << " /usr/local/var/zaka-adobe-block/hosts.block || echo 'ZAKA_WARN:保存 hosts.block 失败'\n";
+                sh << "chmod 644 /usr/local/var/zaka-adobe-block/hosts.block 2>/dev/null || true\n";
+                sh << "dscacheutil -flushcache 2>/dev/null || true\n";
+                sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
+            } else {
+                sh << "rm -f /usr/local/var/zaka-adobe-block/hosts.block\n";
+            }
+
+            // In AI Plugin Mode, unblock main creative .app bundles and only block background helpers
+            // Also persist the exact blocked app list so Revert unblocks 100% of them even across restarts/custom paths
+            int blockedCount = 0;
+            sh << ": > /usr/local/var/zaka-adobe-block/blocked_apps.txt\n";
+            for (const auto& app : apps) {
+                if (aiPluginMode && !IsMacBackgroundHelperApp(app)) {
+                    sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                    sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --remove " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                } else {
+                    sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --add " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                    sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --blockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                    sh << "printf '%s\\n' " << ShellSingleQuote(app) << " >> /usr/local/var/zaka-adobe-block/blocked_apps.txt\n";
+                    blockedCount++;
+                }
+            }
+            sh << "chmod 644 /usr/local/var/zaka-adobe-block/blocked_apps.txt 2>/dev/null || true\n";
+            sh << "echo " << blockedCount << " > /usr/local/var/zaka-adobe-block/fw_count.txt\n";
+            sh << "chmod 644 /usr/local/var/zaka-adobe-block/fw_count.txt\n";
+
+            if (!skipServices) {
+                sh << "touch /usr/local/var/zaka-adobe-block/guard_services.flag\n";
+                sh << "disable_dir() {\n"
+                   << "  local p=\"$1\"\n"
+                   << "  local bak=\"${p}.zaka-disabled\"\n"
+                   << "  local parent\n"
+                   << "  parent=\"$(dirname \"$p\")\"\n"
+                   << "  [ -d \"$parent\" ] || return 0\n"
+                   << "  chflags -R nouchg \"$p\" 2>/dev/null || true\n"
+                   << "  chmod 755 \"$p\" 2>/dev/null || true\n"
+                   << "  if [ -e \"$p\" ] && [ ! -e \"$bak\" ]; then\n"
+                   << "    if [ -d \"$p\" ] && [ -z \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
+                   << "      :\n"
+                   << "    else\n"
+                   << "      mv \"$p\" \"$bak\" 2>/dev/null || echo \"ZAKA_WARN:备份禁用目录失败: $p\"\n"
+                   << "    fi\n"
+                   << "  elif [ -e \"$p\" ] && [ -e \"$bak\" ]; then\n"
+                   << "    rm -rf \"$p\" 2>/dev/null || true\n"
+                   << "  fi\n"
+                   << "  mkdir -p \"$p\" 2>/dev/null || true\n"
+                   << "  chmod 000 \"$p\" 2>/dev/null || true\n"
+                   << "  chflags uchg \"$p\" 2>/dev/null || true\n"
+                   << "}\n";
+
+                sh << "disable_file() {\n"
+                   << "  local p=\"$1\"\n"
+                   << "  local bak=\"${p}.zaka-disabled\"\n"
+                   << "  [ -e \"$p\" ] || return 0\n"
+                   << "  chflags nouchg \"$p\" 2>/dev/null || true\n"
+                   << "  if [ ! -e \"$bak\" ]; then mv \"$p\" \"$bak\" 2>/dev/null || true; else rm -f \"$p\" 2>/dev/null || true; fi\n"
+                   << "}\n";
+
+                sh << "shopt -s nullglob nocaseglob\n";
+                std::vector<std::string> dirs = {
+                    "/Library/LaunchAgents",
+                    "/Library/LaunchDaemons",
+                    (GetHomeDir() / "Library/LaunchAgents").string()
+                };
+                for (const auto& d : dirs) {
+                    sh << "for f in " << ShellSingleQuote(d) << "/*adobe*.plist; do\n"
+                       << "  base=\"$(basename \"$f\")\"\n"
+                       << "  case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
+                       << "  launchctl bootout system \"$f\" >/dev/null 2>&1 || true\n"
+                       << "  if [ -n \"$CONSOLE_UID\" ]; then launchctl bootout \"gui/$CONSOLE_UID\" \"$f\" >/dev/null 2>&1 || true; fi\n"
+                       << "  launchctl unload -w \"$f\" >/dev/null 2>&1 || true\n"
+                       << "  mv \"$f\" \"$f.zaka-disabled\" 2>/dev/null || echo \"ZAKA_WARN:禁用启动项失败: $f\"\n"
+                       << "done\n";
+                }
+                sh << "shopt -u nocaseglob\n";
+
+                const auto& killList = aiPluginMode ? kAdobeCoreGenuineProcesses : kAdobeProcesses;
+                for (const auto& proc : killList) {
+                    sh << "pkill -9 -x " << ShellSingleQuote(proc) << " >/dev/null 2>&1 || true\n";
+                }
+                sh << "pkill -9 -f '/Library/Application Support/Adobe/AdobeGCClient' >/dev/null 2>&1 || true\n";
+                sh << "pkill -9 -f '/Library/Application Support/Adobe/Adobe Desktop Common/AGS' >/dev/null 2>&1 || true\n";
+
+                sh << "disable_dir '/Library/Application Support/Adobe/AdobeGCClient'\n";
+                sh << "disable_dir '/Library/Application Support/Adobe/Adobe Desktop Common/AGS'\n";
+                sh << "disable_dir '/Users/Shared/AdobeGCData'\n";
+                sh << "disable_dir '/Users/Shared/Adobe/AdobeGCData'\n";
+                sh << "disable_dir \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"\n";
+                sh << "disable_file '/Library/Preferences/com.adobe.ags.plist'\n";
+                sh << "disable_file \"$USER_HOME/Library/Preferences/com.adobe.ags.plist\"\n";
+
+                sh << "shopt -s nullglob\n";
+                sh << "for h in /Library/PrivilegedHelperTools/com.adobe.*; do\n"
+                   << "  chflags nouchg \"$h\" 2>/dev/null || true\n"
+                   << "  chmod 000 \"$h\" 2>/dev/null || true\n"
+                   << "done\n";
+            } else {
+                sh << "rm -f /usr/local/var/zaka-adobe-block/guard_services.flag\n";
+            }
+
+            // Write gentle boot guardian (NO WatchPaths on /etc/hosts to prevent VPN/SwitchHosts DNS loops)
+            sh << "cat <<'ZAKA_GUARD_HEAD' > /usr/local/var/zaka-adobe-block/guard.sh\n"
+               << "#!/bin/bash\n"
+               << "set +e\n"
+               << "ZAKA_GUARD_HEAD\n";
+            sh << "printf 'USER_HOME=%s\\n' " << ShellSingleQuote(ShellSingleQuote(userHome)) << " >> /usr/local/var/zaka-adobe-block/guard.sh\n";
+            sh << "cat <<'ZAKA_GUARD_BODY' >> /usr/local/var/zaka-adobe-block/guard.sh\n"
+               << "CONSOLE_UID=\"$(stat -f '%u' /dev/console 2>/dev/null || true)\"\n"
+               << "if [ -f /usr/local/var/zaka-adobe-block/hosts.block ]; then\n"
+               << "  if ! grep -q '# >>> Zaka Adobe Block BEGIN >>>' /etc/hosts 2>/dev/null; then\n"
+               << "    printf '\\n' >> /etc/hosts\n"
+               << "    cat /usr/local/var/zaka-adobe-block/hosts.block >> /etc/hosts\n"
+               << "    chmod 644 /etc/hosts\n"
+               << "    dscacheutil -flushcache 2>/dev/null || true\n"
+               << "  fi\n"
+               << "fi\n"
+               << "if [ -f /usr/local/var/zaka-adobe-block/guard_services.flag ]; then\n"
+               << "  shopt -s nullglob nocaseglob\n"
+               << "  for d in /Library/LaunchAgents /Library/LaunchDaemons \"$USER_HOME/Library/LaunchAgents\"; do\n"
+               << "    [ -d \"$d\" ] || continue\n"
+               << "    for f in \"$d\"/*adobe*.plist; do\n"
+               << "      base=\"$(basename \"$f\")\"\n"
+               << "      case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
+               << "      launchctl bootout system \"$f\" >/dev/null 2>&1 || true\n"
+               << "      [ -n \"$CONSOLE_UID\" ] && launchctl bootout \"gui/$CONSOLE_UID\" \"$f\" >/dev/null 2>&1 || true\n"
+               << "      launchctl unload -w \"$f\" >/dev/null 2>&1 || true\n"
+               << "      mv \"$f\" \"$f.zaka-disabled\" 2>/dev/null || true\n"
+               << "    done\n"
+               << "  done\n"
+               << "  shopt -u nocaseglob\n"
+               << "  for proc in AdobeGCClient AGSService AGMService agshelper AdobeCRDaemon; do\n"
+               << "    pkill -9 -x \"$proc\" >/dev/null 2>&1 || true\n"
+               << "  done\n"
+               << "  for p in '/Library/Application Support/Adobe/AdobeGCClient' '/Library/Application Support/Adobe/Adobe Desktop Common/AGS' '/Users/Shared/AdobeGCData' '/Users/Shared/Adobe/AdobeGCData' \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"; do\n"
+               << "    parent=\"$(dirname \"$p\")\"\n"
+               << "    [ -d \"$parent\" ] || continue\n"
+               << "    bak=\"${p}.zaka-disabled\"\n"
+               << "    if [ ! -d \"$p\" ] || [ -n \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
+               << "      chflags -R nouchg \"$p\" 2>/dev/null || true\n"
+               << "      chmod 755 \"$p\" 2>/dev/null || true\n"
+               << "      if [ -e \"$p\" ] && [ ! -e \"$bak\" ]; then mv \"$p\" \"$bak\" 2>/dev/null || true; else rm -rf \"$p\" 2>/dev/null || true; fi\n"
+               << "      mkdir -p \"$p\" 2>/dev/null || true\n"
+               << "      chmod 000 \"$p\" 2>/dev/null || true\n"
+               << "      chflags uchg \"$p\" 2>/dev/null || true\n"
+               << "    fi\n"
+               << "  done\n"
+               << "fi\n"
+               << "ZAKA_GUARD_BODY\n";
+            sh << "chown root:wheel /usr/local/var/zaka-adobe-block/guard.sh || echo 'ZAKA_WARN:设置 guard.sh 所有者失败'\n";
+            sh << "chmod 755 /usr/local/var/zaka-adobe-block/guard.sh || echo 'ZAKA_WARN:设置 guard.sh 权限失败'\n";
+
+            sh << "cat <<'ZAKA_PLIST_EOF' > " << ShellSingleQuote(kGuardPlistPath) << "\n"
+               << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+               << "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+               << "<plist version=\"1.0\">\n"
+               << "<dict>\n"
+               << "  <key>Label</key>\n"
+               << "  <string>com.rita.adobetools.guard</string>\n"
+               << "  <key>ProgramArguments</key>\n"
+               << "  <array>\n"
+               << "    <string>/bin/bash</string>\n"
+               << "    <string>/usr/local/var/zaka-adobe-block/guard.sh</string>\n"
+               << "  </array>\n"
+               << "  <key>RunAtLoad</key>\n"
+               << "  <true/>\n"
+               << "  <key>StartInterval</key>\n"
+               << "  <integer>300</integer>\n"
+               << "</dict>\n"
+               << "</plist>\n"
+               << "ZAKA_PLIST_EOF\n";
+            sh << "chown root:wheel " << ShellSingleQuote(kGuardPlistPath) << "\n";
+            sh << "chmod 644 " << ShellSingleQuote(kGuardPlistPath) << "\n";
+            sh << "launchctl bootout system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
+            sh << "launchctl bootstrap system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || launchctl load -w " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || echo 'ZAKA_WARN:注册开机守护 LaunchDaemon 失败'\n";
+
+            sh << "date '+%Y-%m-%d %H:%M:%S' > /usr/local/var/zaka-adobe-block/last_applied.txt\n";
+            sh << "chmod 644 /usr/local/var/zaka-adobe-block/last_applied.txt\n";
+
+            SendProgressToUI(55, "等待 macOS 管理员授权执行...");
+            std::string err, out;
+            bool ok = RunPrivilegedShellScript(sh.str(), &err, &out);
+            fs::remove(stagedHosts, cleanEc);
+            fs::remove(stagedBlock, cleanEc);
+
+            int scriptErrs = ReportPrivilegedScriptDiagnostics(out, "Apply");
+            if (ok && scriptErrs == 0) {
+                SendProgressToUI(100, "macOS 断网与防弹窗拦截已生效！");
+                std::string doneMsg = "搞定！已完成 " + std::to_string(domains.size()) + " 条域名 hosts 屏蔽、AdobeGCClient/AGS 锁定及开机守护（未改动系统 DNS，不影响正常上网）。请重启正在运行的 Adobe 软件。";
+                if (needRootInstall) {
+                    doneMsg += " 同时已将 Adobe Tools 永久安装至「应用程序 (/Applications)」。";
+                }
+                SendLogToUI("DONE", doneMsg, true);
+            } else if (ok) {
+                SendProgressToUI(100, "已应用，但有部分报错");
+                SendLogToUI("WARN", "拦截脚本已执行，但有 " + std::to_string(scriptErrs) + " 个步骤报错，请打开错误日志查看详情。", false);
+            } else {
+                SendProgressToUI(0, "操作未完成");
+                SendLogToUI("WARN", "执行取消或失败：" + err, false);
+            }
+        } catch (const std::exception& e) {
+            fs::remove(stagedHosts, cleanEc);
+            fs::remove(stagedBlock, cleanEc);
+            LogError("Apply", std::string("应用拦截异常: ") + e.what());
+            SendProgressToUI(0, "操作异常");
+            SendLogToUI("ERROR", std::string("应用拦截发生异常：") + e.what(), false);
+        } catch (...) {
+            fs::remove(stagedHosts, cleanEc);
+            fs::remove(stagedBlock, cleanEc);
+            LogError("Apply", "应用拦截发生未知异常");
+            SendProgressToUI(0, "操作异常");
+            SendLogToUI("ERROR", "应用拦截发生未知异常", false);
         }
         PostJsonToUI(BuildStatusJsonPayload());
-        g_workerBusy = false;
     }).detach();
 }
 
 static void ExecuteMacRevert() {
-    if (g_workerBusy.exchange(true)) return;
+    if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
     std::vector<std::string> extraCopy;
     {
         std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -2807,109 +3385,148 @@ static void ExecuteMacRevert() {
     }
 
     std::thread([extraCopy]() {
-        SendProgressToUI(20, "正在还原 macOS 防火墙、DNS/hosts、AGS 组件与开机守护...");
-        SendLogToUI("STEP", "开始一键还原 macOS 全部改动", false);
+        ScopedAtomicReset guard(g_workerBusy);
+        fs::path stagedHosts = GetUserSupportDir() / ("staged_hosts_revert_" + std::to_string(getpid()) + ".tmp");
+        std::error_code cleanEc;
+        try {
+            SendProgressToUI(20, "正在还原 macOS 防火墙、DNS/hosts、AGS 组件与开机守护...");
+            SendLogToUI("STEP", "开始一键还原 macOS 全部改动", false);
 
-        auto apps = FindAdobeApps(extraCopy);
-        std::string userHome = GetHomeDir().string();
-        bool mod = false;
-        std::string stripped = StripHostsBlock(ReadFileUtf8(GetSystemHostsPath()), &mod);
-        fs::path stagedHosts = GetUserSupportDir() / "staged_hosts_revert.tmp";
-        if (mod) WriteFileUtf8(stagedHosts, stripped);
+            auto apps = FindAdobeApps(extraCopy);
+            std::set<std::string> appsToUnblock(apps.begin(), apps.end());
+            std::string savedBlocked = ReadFileUtf8(GetStateDir() / "blocked_apps.txt");
+            if (!savedBlocked.empty()) {
+                std::istringstream biss(savedBlocked);
+                std::string bline;
+                while (std::getline(biss, bline)) {
+                    std::string t = Trim(bline);
+                    if (!t.empty()) appsToUnblock.insert(t);
+                }
+            }
 
-        std::ostringstream sh;
-        sh << "set +e\n";
-        sh << "USER_HOME=" << ShellSingleQuote(userHome) << "\n";
+            std::string userHome = GetHomeDir().string();
+            bool mod = false;
+            std::string stripped = StripHostsBlock(ReadFileUtf8(GetSystemHostsPath()), &mod);
+            if (mod) {
+                while (!stripped.empty() && (stripped.back() == '\r' || stripped.back() == '\n')) stripped.pop_back();
+                if (!stripped.empty()) stripped += "\n";
+                std::string ioErr;
+                if (!WriteFileUtf8(stagedHosts, stripped, &ioErr)) {
+                    SendProgressToUI(0, "准备 hosts 还原文件失败");
+                    SendLogToUI("ERROR", "写入 hosts 还原暂存文件失败，已中止操作：" + ioErr, false);
+                    PostJsonToUI(BuildStatusJsonPayload());
+                    return;
+                }
+            }
 
-        // 1. Remove boot guardian LaunchDaemon first so it won't re-lock anything
-        sh << "launchctl bootout system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
-        sh << "launchctl unload -w " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
-        sh << "rm -f " << ShellSingleQuote(kGuardPlistPath) << " /usr/local/var/zaka-adobe-block/guard.sh /usr/local/var/zaka-adobe-block/hosts.block /usr/local/var/zaka-adobe-block/guard_services.flag /usr/local/var/zaka-adobe-block/fw_count.txt\n";
+            std::ostringstream sh;
+            sh << "set +e\n";
+            sh << "USER_HOME=" << ShellSingleQuote(userHome) << "\n";
 
-        // 2. Remove only /etc/resolver files added by Adobe Tools
-        for (const auto& rd : kMacResolverDomains) {
-            std::string rp = "/etc/resolver/" + rd;
-            sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
-        }
+            // 1. Remove boot guardian LaunchDaemon first so it won't re-lock anything
+            sh << "launchctl bootout system " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
+            sh << "launchctl unload -w " << ShellSingleQuote(kGuardPlistPath) << " >/dev/null 2>&1 || true\n";
+            sh << "rm -f " << ShellSingleQuote(kGuardPlistPath) << " /usr/local/var/zaka-adobe-block/guard.sh /usr/local/var/zaka-adobe-block/hosts.block /usr/local/var/zaka-adobe-block/guard_services.flag /usr/local/var/zaka-adobe-block/fw_count.txt /usr/local/var/zaka-adobe-block/blocked_apps.txt\n";
 
-        // 3. Restore /etc/hosts
-        if (mod) {
-            sh << "cp " << ShellSingleQuote(stagedHosts.string()) << " /etc/hosts\n";
-            sh << "chmod 644 /etc/hosts\n";
-        }
-        sh << "dscacheutil -flushcache 2>/dev/null || true\n";
-        sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
+            // 2. Remove only /etc/resolver files added by Adobe Tools
+            for (const auto& rd : kMacResolverDomains) {
+                std::string rp = "/etc/resolver/" + rd;
+                sh << "if [ -f " << ShellSingleQuote(rp) << " ] && grep -q " << ShellSingleQuote(kResolverMarker) << " " << ShellSingleQuote(rp) << " 2>/dev/null; then rm -f " << ShellSingleQuote(rp) << "; fi\n";
+            }
 
-        // 4. Unblock firewall apps
-        for (const auto& app : apps) {
-            sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-            sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --remove " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
-        }
+            // 3. Restore /etc/hosts & ensure localhost loopback entries remain intact for local-server apps (e.g. PixCake)
+            if (mod) {
+                sh << "cp " << ShellSingleQuote(stagedHosts.string()) << " /etc/hosts || echo 'ZAKA_ERR:还原写入 /etc/hosts 失败'\n";
+            }
+            sh << "if ! grep -Eq '^[[:space:]]*127\\.0\\.0\\.1[[:space:]].*localhost' /etc/hosts 2>/dev/null; then printf '\\n127.0.0.1 localhost\\n' >> /etc/hosts; fi\n";
+            sh << "if ! grep -Eq '^[[:space:]]*::1[[:space:]].*localhost' /etc/hosts 2>/dev/null; then printf '::1 localhost\\n' >> /etc/hosts; fi\n";
+            sh << "chmod 644 /etc/hosts 2>/dev/null || true\n";
+            sh << "dscacheutil -flushcache 2>/dev/null || true\n";
+            sh << "killall -HUP mDNSResponder 2>/dev/null || true\n";
 
-        // 5. Restore locked AGS / AdobeGCClient / AdobeGCData folders and preferences
-        sh << "restore_dir() {\n"
-           << "  local p=\"$1\"\n"
-           << "  local bak=\"${p}.zaka-disabled\"\n"
-           << "  chflags -R nouchg \"$p\" 2>/dev/null || true\n"
-           << "  chmod 755 \"$p\" 2>/dev/null || true\n"
-           << "  if [ -e \"$bak\" ]; then\n"
-           << "    rm -rf \"$p\" 2>/dev/null || true\n"
-           << "    mv \"$bak\" \"$p\" 2>/dev/null || true\n"
-           << "  elif [ -d \"$p\" ] && [ -z \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
-           << "    rmdir \"$p\" 2>/dev/null || true\n"
-           << "  fi\n"
-           << "}\n";
-        sh << "restore_file() {\n"
-           << "  local p=\"$1\"\n"
-           << "  local bak=\"${p}.zaka-disabled\"\n"
-           << "  if [ -e \"$bak\" ]; then rm -f \"$p\" 2>/dev/null || true; mv \"$bak\" \"$p\" 2>/dev/null || true; fi\n"
-           << "}\n";
+            // 4. Unblock all firewall apps (current scan + persisted blocked_apps.txt)
+            for (const auto& app : appsToUnblock) {
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+                sh << "/usr/libexec/ApplicationFirewall/socketfilterfw --remove " << ShellSingleQuote(app) << " >/dev/null 2>&1 || true\n";
+            }
 
-        sh << "restore_dir '/Library/Application Support/Adobe/AdobeGCClient'\n";
-        sh << "restore_dir '/Library/Application Support/Adobe/Adobe Desktop Common/AGS'\n";
-        sh << "restore_dir '/Users/Shared/AdobeGCData'\n";
-        sh << "restore_dir '/Users/Shared/Adobe/AdobeGCData'\n";
-        sh << "restore_dir \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"\n";
-        sh << "restore_file '/Library/Preferences/com.adobe.ags.plist'\n";
-        sh << "restore_file \"$USER_HOME/Library/Preferences/com.adobe.ags.plist\"\n";
+            // 5. Restore locked AGS / AdobeGCClient / AdobeGCData folders and preferences
+            sh << "restore_dir() {\n"
+               << "  local p=\"$1\"\n"
+               << "  local bak=\"${p}.zaka-disabled\"\n"
+               << "  chflags -R nouchg \"$p\" 2>/dev/null || true\n"
+               << "  chmod 755 \"$p\" 2>/dev/null || true\n"
+               << "  if [ -e \"$bak\" ]; then\n"
+               << "    rm -rf \"$p\" 2>/dev/null || true\n"
+               << "    mv \"$bak\" \"$p\" 2>/dev/null || echo \"ZAKA_WARN:恢复目录失败: $p\"\n"
+               << "  elif [ -d \"$p\" ] && [ -z \"$(ls -A \"$p\" 2>/dev/null)\" ]; then\n"
+               << "    rmdir \"$p\" 2>/dev/null || true\n"
+               << "  fi\n"
+               << "}\n";
+            sh << "restore_file() {\n"
+               << "  local p=\"$1\"\n"
+               << "  local bak=\"${p}.zaka-disabled\"\n"
+               << "  if [ -e \"$bak\" ]; then rm -f \"$p\" 2>/dev/null || true; mv \"$bak\" \"$p\" 2>/dev/null || echo \"ZAKA_WARN:恢复文件失败: $p\"; fi\n"
+               << "}\n";
 
-        sh << "shopt -s nullglob\n";
-        sh << "for h in /Library/PrivilegedHelperTools/com.adobe.*; do\n"
-           << "  chflags nouchg \"$h\" 2>/dev/null || true\n"
-           << "  chmod 755 \"$h\" 2>/dev/null || true\n"
-           << "done\n";
+            sh << "restore_dir '/Library/Application Support/Adobe/AdobeGCClient'\n";
+            sh << "restore_dir '/Library/Application Support/Adobe/Adobe Desktop Common/AGS'\n";
+            sh << "restore_dir '/Users/Shared/AdobeGCData'\n";
+            sh << "restore_dir '/Users/Shared/Adobe/AdobeGCData'\n";
+            sh << "restore_dir \"$USER_HOME/Library/Application Support/Adobe/AdobeGCClient\"\n";
+            sh << "restore_file '/Library/Preferences/com.adobe.ags.plist'\n";
+            sh << "restore_file \"$USER_HOME/Library/Preferences/com.adobe.ags.plist\"\n";
 
-        // 6. Restore all disabled Adobe LaunchAgents & LaunchDaemons
-        sh << "shopt -s nullglob nocaseglob\n";
-        std::vector<std::string> dirs = {
-            "/Library/LaunchAgents",
-            "/Library/LaunchDaemons",
-            (GetHomeDir() / "Library/LaunchAgents").string()
-        };
-        for (const auto& d : dirs) {
-            sh << "for f in " << ShellSingleQuote(d) << "/*adobe*.plist.zaka-disabled; do\n"
-               << "  base=\"$(basename \"$f\")\"\n"
-               << "  case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
-               << "  mv \"$f\" \"${f%.zaka-disabled}\" 2>/dev/null || true\n"
+            sh << "shopt -s nullglob\n";
+            sh << "for h in /Library/PrivilegedHelperTools/com.adobe.*; do\n"
+               << "  chflags nouchg \"$h\" 2>/dev/null || true\n"
+               << "  chmod 755 \"$h\" 2>/dev/null || true\n"
                << "done\n";
-        }
-        sh << "shopt -u nocaseglob\n";
-        sh << "rm -f /usr/local/var/zaka-adobe-block/last_applied.txt\n";
 
-        std::string err;
-        bool ok = RunPrivilegedShellScript(sh.str(), &err);
-        std::error_code ec;
-        fs::remove(stagedHosts, ec);
+            // 6. Restore all disabled Adobe LaunchAgents & LaunchDaemons
+            sh << "shopt -s nullglob nocaseglob\n";
+            std::vector<std::string> dirs = {
+                "/Library/LaunchAgents",
+                "/Library/LaunchDaemons",
+                (GetHomeDir() / "Library/LaunchAgents").string()
+            };
+            for (const auto& d : dirs) {
+                sh << "for f in " << ShellSingleQuote(d) << "/*adobe*.plist.zaka-disabled; do\n"
+                   << "  base=\"$(basename \"$f\")\"\n"
+                   << "  case \"$base\" in com.rita.adobetools*) continue ;; esac\n"
+                   << "  mv \"$f\" \"${f%.zaka-disabled}\" 2>/dev/null || echo \"ZAKA_WARN:恢复启动项失败: $f\"\n"
+                   << "done\n";
+            }
+            sh << "shopt -u nocaseglob\n";
+            sh << "rm -f /usr/local/var/zaka-adobe-block/last_applied.txt\n";
 
-        if (ok) {
-            SendProgressToUI(100, "已全部还原！");
-            SendLogToUI("DONE", "已还原 hosts、/etc/resolver、应用防火墙、AGS/AdobeGCClient 与 Adobe 启动项，并移除开机守护。", true);
-        } else {
-            SendProgressToUI(0, "还原未完成");
-            SendLogToUI("WARN", "还原取消或失败：" + err, false);
+            std::string err, out;
+            bool ok = RunPrivilegedShellScript(sh.str(), &err, &out);
+            fs::remove(stagedHosts, cleanEc);
+
+            int scriptErrs = ReportPrivilegedScriptDiagnostics(out, "Revert");
+            if (ok && scriptErrs == 0) {
+                SendProgressToUI(100, "已全部还原！");
+                SendLogToUI("DONE", "已还原 hosts、/etc/resolver、应用防火墙、AGS/AdobeGCClient 与 Adobe 启动项，并移除开机守护。如像素蛋糕等软件在还原前曾处于后台卡死状态，请在「活动监视器」强制退出其残留进程后重新打开。", true);
+            } else if (ok) {
+                SendProgressToUI(100, "还原完成（部分步骤有报错）");
+                SendLogToUI("WARN", "还原已执行，但有 " + std::to_string(scriptErrs) + " 项异常，请查看错误日志。", false);
+            } else {
+                SendProgressToUI(0, "还原未完成");
+                SendLogToUI("WARN", "还原取消或失败：" + err, false);
+            }
+        } catch (const std::exception& e) {
+            fs::remove(stagedHosts, cleanEc);
+            LogError("Revert", std::string("还原异常: ") + e.what());
+            SendProgressToUI(0, "还原异常");
+            SendLogToUI("ERROR", std::string("还原配置发生异常：") + e.what(), false);
+        } catch (...) {
+            fs::remove(stagedHosts, cleanEc);
+            LogError("Revert", "还原发生未知异常");
+            SendProgressToUI(0, "还原异常");
+            SendLogToUI("ERROR", "还原配置发生未知异常", false);
         }
         PostJsonToUI(BuildStatusJsonPayload());
-        g_workerBusy = false;
     }).detach();
 }
 
@@ -2986,12 +3603,43 @@ static void ExecuteMacRevert() {
 
     NSString* htmlPath = [[NSBundle mainBundle] pathForResource:@"ui" ofType:@"html"];
     if (htmlPath) {
-        NSString* htmlStr = [NSString stringWithContentsOfFile:htmlPath encoding:NSUTF8StringEncoding error:nil];
-        [self.webView loadHTMLString:htmlStr baseURL:[NSURL fileURLWithPath:[htmlPath stringByDeletingLastPathComponent]]];
+        NSError* readErr = nil;
+        NSString* htmlStr = [NSString stringWithContentsOfFile:htmlPath encoding:NSUTF8StringEncoding error:&readErr];
+        if (htmlStr) {
+            [self.webView loadHTMLString:htmlStr baseURL:[NSURL fileURLWithPath:[htmlPath stringByDeletingLastPathComponent]]];
+        } else {
+            std::string errMsg = readErr && readErr.localizedDescription ? std::string([readErr.localizedDescription UTF8String]) : "读取 ui.html 失败";
+            LogError("WKWebView", "加载界面文件失败: " + errMsg);
+            [self.webView loadHTMLString:@"<html><body style='background:#0b0d11;color:#fff;font-family:-apple-system;padding:24px;'>Failed to load ui.html. Check ~/Library/Application Support/AdobeTools/logs/error.log</body></html>" baseURL:nil];
+        }
+    } else {
+        LogError("WKWebView", "应用包内未找到 Resources/ui.html");
+        [self.webView loadHTMLString:@"<html><body style='background:#0b0d11;color:#fff;font-family:-apple-system;padding:24px;'>Missing ui.html resource.</body></html>" baseURL:nil];
     }
 
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)webView:(WKWebView*)webView didFailNavigation:(WKNavigation*)navigation withError:(NSError*)error {
+    if (!error) return;
+    LogError("WKWebView", "页面导航失败: " + std::string(error.localizedDescription ? [error.localizedDescription UTF8String] : "unknown"));
+}
+
+- (void)webView:(WKWebView*)webView didFailProvisionalNavigation:(WKNavigation*)navigation withError:(NSError*)error {
+    if (!error) return;
+    LogError("WKWebView", "页面初始加载失败: " + std::string(error.localizedDescription ? [error.localizedDescription UTF8String] : "unknown"));
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView*)webView {
+    LogError("WKWebView", "WKWebView 渲染进程意外终止，正在尝试重新加载界面");
+    NSString* htmlPath = [[NSBundle mainBundle] pathForResource:@"ui" ofType:@"html"];
+    if (htmlPath) {
+        NSString* htmlStr = [NSString stringWithContentsOfFile:htmlPath encoding:NSUTF8StringEncoding error:nil];
+        if (htmlStr) {
+            [webView loadHTMLString:htmlStr baseURL:[NSURL fileURLWithPath:[htmlPath stringByDeletingLastPathComponent]]];
+        }
+    }
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
@@ -3001,7 +3649,12 @@ static void ExecuteMacRevert() {
 - (void)userContentController:(WKUserContentController*)userContentController didReceiveScriptMessage:(WKScriptMessage*)message {
     if (![message.body isKindOfClass:[NSString class]]) return;
     std::string jsonMsg = [(NSString*)message.body UTF8String];
-    std::string cmd = JsonGetString(jsonMsg, "cmd");
+    NSDictionary* msgDict = ParseJsonObjectDict(jsonMsg);
+    if (!msgDict) {
+        LogError("IPC", "收到无法解析的 UI 消息 JSON: " + jsonMsg.substr(0, 200));
+        return;
+    }
+    std::string cmd = JsonDictGetString(msgDict, "cmd");
 
     if (cmd == "init" || cmd == "refresh") {
         SpawnRefreshAsync();
@@ -3013,7 +3666,7 @@ static void ExecuteMacRevert() {
             }
         }
     } else if (cmd == "setTheme") {
-        std::string theme = JsonGetString(jsonMsg, "value");
+        std::string theme = JsonDictGetString(msgDict, "value");
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAppearanceName name = (theme == "dark") ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
             self.window.appearance = [NSAppearance appearanceNamed:name];
@@ -3056,11 +3709,17 @@ static void ExecuteMacRevert() {
         }
         SpawnRefreshAsync();
     } else if (cmd == "saveDomains") {
-        WriteFileUtf8(GetCustomDomainsPath(), JsonGetString(jsonMsg, "content"));
-        SendLogToUI("OK", "已保存自定义域名清单", false);
+        std::string ioErr;
+        if (WriteFileUtf8(GetCustomDomainsPath(), JsonDictGetString(msgDict, "content"), &ioErr)) {
+            SendLogToUI("OK", "已保存自定义域名清单", false);
+            PostJsonToUI("{\"type\":\"domainsSaved\",\"ok\":true}");
+        } else {
+            SendLogToUI("ERROR", "保存自定义域名清单失败: " + ioErr, false);
+            PostJsonToUI("{\"type\":\"domainsSaved\",\"ok\":false,\"error\":\"" + JsonEscape(ioErr) + "\"}");
+        }
         SpawnRefreshAsync();
     } else if (cmd == "locateFile") {
-        std::string p = JsonGetString(jsonMsg, "path");
+        std::string p = JsonDictGetString(msgDict, "path");
         if (!p.empty()) {
             NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:p.c_str()]];
             [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
@@ -3068,23 +3727,65 @@ static void ExecuteMacRevert() {
     } else if (cmd == "openHostsDir") {
         [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:@"/etc"]];
     } else if (cmd == "openStateDir") {
+        std::error_code ec;
         fs::path sd = GetStateDir();
-        if (!fs::exists(sd)) sd = GetUserSupportDir();
+        if (!fs::exists(sd, ec)) sd = GetUserSupportDir();
+        fs::create_directories(sd, ec);
         [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:sd.c_str()]]];
+    } else if (cmd == "openErrorLog") {
+        fs::path logPath = GetErrorLogPath();
+        std::error_code ec;
+        if (!fs::exists(logPath, ec)) {
+            LogSessionBanner("GUI");
+        }
+        NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:logPath.c_str()]];
+        if (![[NSWorkspace sharedWorkspace] openURL:u]) {
+            [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
+        }
+    } else if (cmd == "openLogDir") {
+        fs::path logDir = GetErrorLogPath().parent_path();
+        std::error_code ec;
+        fs::create_directories(logDir, ec);
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:logDir.c_str()]]];
+    } else if (cmd == "clearErrorLog") {
+        if (ClearErrorLogFile()) {
+            SendLogToUI("INFO", "已清空持久化错误日志文件: " + GetErrorLogPath().string(), false);
+            PostJsonToUI("{\"type\":\"errorLogCleared\",\"ok\":true}");
+            SpawnRefreshAsync();
+        } else {
+            SendLogToUI("ERROR", "清空错误日志文件失败", false);
+        }
+    } else if (cmd == "logClientError") {
+        std::string source = JsonDictGetString(msgDict, "source", "UI");
+        std::string errMsg = JsonDictGetString(msgDict, "message");
+        std::string stack = JsonDictGetString(msgDict, "stack");
+        if (!errMsg.empty()) {
+            std::string full = errMsg;
+            if (!stack.empty()) full += " | stack: " + stack.substr(0, 600);
+            LogError("UI:" + source, full);
+        }
     } else if (cmd == "openUrl") {
-        std::string url = JsonGetString(jsonMsg, "url");
+        std::string url = JsonDictGetString(msgDict, "url");
         if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
             NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:url.c_str()]];
             if (u) [[NSWorkspace sharedWorkspace] openURL:u];
         }
     } else if (cmd == "selftest") {
-        if (g_workerBusy.exchange(true)) return;
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 24 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤与 Camera Raw 修复自检：", false);
-            int fails = RunSelfTestEngine(SendLogToUI);
-            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (24/24 PASS)" : "自检发现异常");
+            ScopedAtomicReset guard(g_workerBusy);
+            try {
+                SendLogToUI("STEP", "开始运行内置 27 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤、Camera Raw 修复、第三方插件防误伤与错误日志自检：", false);
+                int fails = RunSelfTestEngine(SendLogToUI);
+                SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (27/27 PASS)" : "自检发现异常");
+            } catch (const std::exception& e) {
+                LogError("SelfTest", std::string("自检异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("内置自检发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("SelfTest", "自检发生未知异常");
+                SendLogToUI("ERROR", "内置自检发生未知异常", false);
+            }
             PostJsonToUI(BuildStatusJsonPayload());
-            g_workerBusy = false;
         }).detach();
     } else if (cmd == "repairNetwork") {
         ExecuteMacNetworkRepair();
@@ -3093,31 +3794,39 @@ static void ExecuteMacRevert() {
     } else if (cmd == "syncCloudDomains") {
         SyncCloudDomainsMacAsync();
     } else if (cmd == "exportMihomoRules") {
-        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", LoadSavedAiPluginMode());
+        bool aiPluginMode = JsonDictGetBool(msgDict, "aiPluginMode", LoadSavedAiPluginMode());
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
         std::thread([extraCopy, aiPluginMode]() {
-            fs::path outDir;
-            std::string err;
-            if (ExportMihomoRulesMac(extraCopy, outDir, err, aiPluginMode)) {
-                SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + outDir.string(), false);
-                PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(outDir.string()) + "\"}");
-                std::string targetFile = (outDir / "adobe-block.yaml").string();
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:targetFile.c_str()]];
-                    if (u) [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
-                });
-            } else {
-                SendLogToUI("WARN", "导出 Mihomo 规则集失败：" + err, false);
+            try {
+                fs::path outDir;
+                std::string err;
+                if (ExportMihomoRulesMac(extraCopy, outDir, err, aiPluginMode)) {
+                    SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + outDir.string(), false);
+                    PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(outDir.string()) + "\"}");
+                    std::string targetFile = (outDir / "adobe-block.yaml").string();
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        NSURL* u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:targetFile.c_str()]];
+                        if (u) [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[u]];
+                    });
+                } else {
+                    SendLogToUI("ERROR", "导出 Mihomo 规则集失败：" + err, false);
+                }
+            } catch (const std::exception& e) {
+                LogError("Mihomo", std::string("导出规则异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("导出 Mihomo 规则集异常：") + e.what(), false);
+            } catch (...) {
+                LogError("Mihomo", "导出规则发生未知异常");
+                SendLogToUI("ERROR", "导出 Mihomo 规则集发生未知异常", false);
             }
         }).detach();
     } else if (cmd == "speedTestProxies") {
         SpawnSpeedTestProxiesMacAsync();
     } else if (cmd == "checkUpdate") {
-        CheckForUpdatesMacAsync(JsonGetBool(jsonMsg, "silent", false));
+        CheckForUpdatesMacAsync(JsonDictGetBool(msgDict, "silent", false));
     } else if (cmd == "downloadUpdate") {
         [self startMacUpdateDownload];
     } else if (cmd == "cancelUpdate") {
@@ -3129,35 +3838,49 @@ static void ExecuteMacRevert() {
         [self invalidateActiveDownloadSession];
     } else if (cmd == "setUpdateConfig") {
         UpdateConfig cfg = LoadUpdateConfig();
-        if (jsonMsg.find("\"autoCheck\"") != std::string::npos) {
-            cfg.autoCheck = JsonGetBool(jsonMsg, "autoCheck", cfg.autoCheck);
+        if (JsonDictHasKey(msgDict, "autoCheck")) {
+            cfg.autoCheck = JsonDictGetBool(msgDict, "autoCheck", cfg.autoCheck);
         }
-        if (jsonMsg.find("\"ignoredVersion\"") != std::string::npos) {
-            cfg.ignoredVersion = JsonGetString(jsonMsg, "ignoredVersion");
+        if (JsonDictHasKey(msgDict, "ignoredVersion")) {
+            cfg.ignoredVersion = JsonDictGetString(msgDict, "ignoredVersion");
         }
-        if (jsonMsg.find("\"proxyMode\"") != std::string::npos) {
-            std::string pm = ToLowerAscii(Trim(JsonGetString(jsonMsg, "proxyMode")));
+        if (JsonDictHasKey(msgDict, "proxyMode")) {
+            std::string pm = ToLowerAscii(Trim(JsonDictGetString(msgDict, "proxyMode")));
             if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
         }
-        if (jsonMsg.find("\"proxyId\"") != std::string::npos) {
-            cfg.proxyId = Trim(JsonGetString(jsonMsg, "proxyId"));
+        if (JsonDictHasKey(msgDict, "proxyId")) {
+            cfg.proxyId = Trim(JsonDictGetString(msgDict, "proxyId"));
         }
-        if (jsonMsg.find("\"customProxyUrl\"") != std::string::npos) {
-            std::string rawCustom = Trim(JsonGetString(jsonMsg, "customProxyUrl"));
-            cfg.customProxyUrl = rawCustom.empty() ? "" : NormalizeProxyBaseUrl(rawCustom);
+        if (JsonDictHasKey(msgDict, "customProxyUrl")) {
+            std::string rawCustom = Trim(JsonDictGetString(msgDict, "customProxyUrl"));
+            if (rawCustom.empty()) {
+                cfg.customProxyUrl.clear();
+            } else {
+                std::string norm = NormalizeProxyBaseUrl(rawCustom);
+                if (!norm.empty()) {
+                    cfg.customProxyUrl = norm;
+                } else {
+                    SendLogToUI("WARN", "自定义镜像地址格式无效，已忽略：" + rawCustom, false);
+                }
+            }
         }
         SaveUpdateConfig(cfg);
         MacReleaseInfo rel;
+        std::string lastSt, lastMsg;
         {
             std::lock_guard<std::mutex> lock(g_updateMutex);
             rel = g_cachedRelease;
+            lastSt = g_lastMacUpdateState;
+            lastMsg = g_lastMacUpdateMsg;
         }
-        std::string st = (!rel.version.empty() && CompareSemVer(kAppVersion, rel.version) < 0) ? "available" : "idle";
-        PostUpdateStateMac(st, true, rel, 0, 0, 0, 0, "", cfg);
+        if (lastSt.empty()) {
+            lastSt = (!rel.version.empty() && CompareSemVer(kAppVersion, rel.version) < 0) ? "available" : "idle";
+        }
+        PostUpdateStateMac(lastSt, true, rel, 0, 0, 0, 0, lastMsg, cfg);
     } else if (cmd == "apply") {
-        ExecuteMacApply(JsonGetBool(jsonMsg, "skipHosts", false),
-                        JsonGetBool(jsonMsg, "skipServices", false),
-                        JsonGetBool(jsonMsg, "aiPluginMode", false));
+        ExecuteMacApply(JsonDictGetBool(msgDict, "skipHosts", false),
+                        JsonDictGetBool(msgDict, "skipServices", false),
+                        JsonDictGetBool(msgDict, "aiPluginMode", false));
     } else if (cmd == "revert") {
         ExecuteMacRevert();
     }
@@ -3188,20 +3911,30 @@ static void ExecuteMacRevert() {
         PostUpdateStateMac("downloading", false, rel, 0, 0, rel.assetSize, 0, "正在自动优选最快的 GitHub 加速节点...", cfg);
     }
     std::thread([self, rel, cfg]() {
-        auto chain = ResolveUpdateProxyChainMac(cfg, cfg.proxyMode == "auto");
-        {
-            std::lock_guard<std::mutex> lock(g_updateMutex);
-            g_activeMacProxyChain = chain;
-            g_activeMacProxyIdx = 0;
-        }
-        if (g_updateCancel.load()) {
-            PostUpdateStateMac("available", false, rel, 0, 0, 0, 0, "已取消下载更新", LoadUpdateConfig());
+        try {
+            auto chain = ResolveUpdateProxyChainMac(cfg, cfg.proxyMode == "auto");
+            {
+                std::lock_guard<std::mutex> lock(g_updateMutex);
+                g_activeMacProxyChain = chain;
+                g_activeMacProxyIdx = 0;
+            }
+            if (g_updateCancel.load()) {
+                PostUpdateStateMac("available", false, rel, 0, 0, 0, 0, "已取消下载更新", LoadUpdateConfig());
+                g_updateBusy = false;
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self startMacDownloadAttemptAtIndex:0];
+            });
+        } catch (const std::exception& e) {
+            LogError("Update", std::string("初始化下载任务异常: ") + e.what());
+            PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, std::string("初始化下载失败：") + e.what(), LoadUpdateConfig());
             g_updateBusy = false;
-            return;
+        } catch (...) {
+            LogError("Update", "初始化下载任务发生未知异常");
+            PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "初始化下载发生未知异常", LoadUpdateConfig());
+            g_updateBusy = false;
         }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self startMacDownloadAttemptAtIndex:0];
-        });
     }).detach();
 }
 
@@ -3209,23 +3942,33 @@ static void ExecuteMacRevert() {
     MacReleaseInfo rel;
     GitHubProxyNode proxy;
     bool hasProxy = false;
+    UpdateConfig cfg = LoadUpdateConfig();
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         rel = g_cachedRelease;
+        g_downloadConfigCache = cfg;
         if (idx < g_activeMacProxyChain.size()) {
             proxy = g_activeMacProxyChain[idx];
             g_activeMacProxyIdx = idx;
             hasProxy = true;
         }
     }
-    UpdateConfig cfg = LoadUpdateConfig();
     if (!hasProxy) {
+        LogError("Update", "所有 GitHub 加速镜像与直连均下载失败");
         PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, "所有 GitHub 加速镜像与直连均下载失败", cfg);
         g_updateBusy = false;
         return;
     }
     std::string finalUrl = ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl);
     if (!IsAllowedMacUpdateUrl(finalUrl)) {
+        LogWarn("Update", "下载地址未通过安全校验，跳过节点: " + finalUrl);
+        [self startMacDownloadAttemptAtIndex:idx + 1];
+        return;
+    }
+    NSString* nsUrl = [NSString stringWithUTF8String:finalUrl.c_str()];
+    NSURL* u = nsUrl ? [NSURL URLWithString:nsUrl] : nil;
+    if (!u) {
+        LogError("Update", "下载地址无法构造 NSURL: " + finalUrl);
         [self startMacDownloadAttemptAtIndex:idx + 1];
         return;
     }
@@ -3236,12 +3979,12 @@ static void ExecuteMacRevert() {
 
     [self invalidateActiveDownloadSession];
     self.downloadStartTime = CFAbsoluteTimeGetCurrent();
+    self.lastProgressReportTime = 0;
     NSURLSessionConfiguration* scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     scfg.timeoutIntervalForRequest = 20.0;
     scfg.timeoutIntervalForResource = 300.0;
     NSURLSession* session = [NSURLSession sessionWithConfiguration:scfg delegate:self delegateQueue:nil];
     self.activeDownloadSession = session;
-    NSURL* u = [NSURL URLWithString:[NSString stringWithUTF8String:finalUrl.c_str()]];
     self.activeDownloadTask = [session downloadTaskWithURL:u];
     [self.activeDownloadTask resume];
 }
@@ -3251,20 +3994,28 @@ static void ExecuteMacRevert() {
       didWriteData:(int64_t)bytesWritten
  totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    double now = CFAbsoluteTimeGetCurrent();
+    if (self.lastProgressReportTime > 0 && (now - self.lastProgressReportTime) < 0.10) {
+        return;
+    }
+    self.lastProgressReportTime = now;
+
     MacReleaseInfo rel;
     GitHubProxyNode proxy = FindGitHubProxyById("direct");
+    UpdateConfig cfg;
     {
         std::lock_guard<std::mutex> lock(g_updateMutex);
         rel = g_cachedRelease;
+        cfg = g_downloadConfigCache;
         if (g_activeMacProxyIdx < g_activeMacProxyChain.size()) proxy = g_activeMacProxyChain[g_activeMacProxyIdx];
     }
     int64_t tot = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : rel.assetSize;
-    double elapsed = std::max(0.05, CFAbsoluteTimeGetCurrent() - self.downloadStartTime);
+    double elapsed = std::max(0.05, now - self.downloadStartTime);
     int64_t speed = (int64_t)((double)totalBytesWritten / elapsed);
     int pct = tot > 0 ? (int)std::min<int64_t>(99, (totalBytesWritten * 100) / tot) : 50;
     std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
     PostUpdateStateMac("downloading", false, rel, pct, totalBytesWritten, tot, speed,
-                       "正在通过 " + viaTag + " 下载 " + rel.assetName + "...", LoadUpdateConfig(), proxy.id, proxy.label);
+                       "正在通过 " + viaTag + " 下载 " + rel.assetName + "...", cfg, proxy.id, proxy.label);
 }
 
 - (void)URLSession:(NSURLSession*)session
@@ -3290,6 +4041,7 @@ didFinishDownloadingToURL:(NSURL*)location {
         httpCode = ((NSHTTPURLResponse*)downloadTask.response).statusCode;
     }
     if (httpCode < 200 || httpCode >= 300) {
+        LogWarn("Update", "下载节点返回 HTTP " + std::to_string((int)httpCode) + " (proxy=" + proxy.id + ")");
         if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
             SendLogToUI("WARN", "当前下载节点返回 HTTP " + std::to_string((int)httpCode) + "，自动切换备用节点重试...", false);
             dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
@@ -3313,6 +4065,7 @@ didFinishDownloadingToURL:(NSURL*)location {
     NSURL* destUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:destPath.c_str()]];
     if (![[NSFileManager defaultManager] copyItemAtURL:location toURL:destUrl error:&moveErr]) {
         std::string errMsg = moveErr ? std::string([moveErr.localizedDescription UTF8String]) : "保存安装包失败";
+        LogError("Update", "复制已下载安装包失败: " + errMsg);
         PostUpdateStateMac("error", false, rel, 0, 0, 0, 0, errMsg, cfg);
         g_updateBusy = false;
         return;
@@ -3321,6 +4074,7 @@ didFinishDownloadingToURL:(NSURL*)location {
     // Sanity check file size (avoid HTML error pages from misbehaving proxies)
     auto fileSize = fs::file_size(destPath, ec);
     if (ec || fileSize < 32768) {
+        LogWarn("Update", "下载文件体积异常 (" + std::to_string((uint64_t)fileSize) + " B, proxy=" + proxy.id + ")");
         fs::remove(destPath, ec);
         if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
             SendLogToUI("WARN", "下载文件体积异常，自动切换备用加速节点重试...", false);
@@ -3335,6 +4089,7 @@ didFinishDownloadingToURL:(NSURL*)location {
     if (!rel.checksumAssetUrl.empty()) {
         std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
         if (!proxy.baseUrl.empty()) sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, proxy.baseUrl));
+        bool checksumVerified = false;
         for (const auto& sumUrl : sumUrls) {
             NSInteger sc = 0;
             std::string sumStr, sumErr;
@@ -3343,6 +4098,7 @@ didFinishDownloadingToURL:(NSURL*)location {
                 if (!expected.empty()) {
                     std::string actual;
                     if (!ComputeFileSha256Hex(destPath, actual) || actual != expected) {
+                        LogError("Update", "SHA-256 校验失败: expected=" + expected + " actual=" + actual + " proxy=" + proxy.id);
                         fs::remove(destPath, ec);
                         if (!g_updateCancel.load() && curIdx + 1 < chainSize) {
                             SendLogToUI("WARN", "SHA-256 校验未通过，自动切换备用节点重新下载...", false);
@@ -3354,9 +4110,13 @@ didFinishDownloadingToURL:(NSURL*)location {
                         return;
                     }
                     SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
+                    checksumVerified = true;
                     break;
                 }
             }
+        }
+        if (!checksumVerified) {
+            SendLogToUI("WARN", "未能拉取 SHA256SUMS.txt 校验清单，请自行核对安装包来源后安装", false);
         }
     }
 
@@ -3395,6 +4155,7 @@ didFinishDownloadingToURL:(NSURL*)location {
         return;
     }
     std::string errMsg = error.localizedDescription ? std::string([error.localizedDescription UTF8String]) : "网络错误";
+    LogError("Update", "下载失败 (code=" + std::to_string((long)error.code) + "): " + errMsg);
     if (curIdx + 1 < chainSize) {
         SendLogToUI("WARN", "当前加速节点下载失败（" + errMsg + "），自动切换备用节点重试...", false);
         dispatch_async(dispatch_get_main_queue(), ^{ [self startMacDownloadAttemptAtIndex:curIdx + 1]; });
@@ -3407,18 +4168,35 @@ didFinishDownloadingToURL:(NSURL*)location {
 @end
 
 int main(int argc, const char* argv[]) {
+    InstallCrashHandlers();
     if (argc >= 2 && std::string(argv[1]) == "selftest") {
         int fails = RunSelfTestEngine([](const std::string& tag, const std::string& text, bool) {
             std::cout << "  " << tag << "  " << text << "\n";
         });
         return fails == 0 ? 0 : 1;
     }
+    if (argc >= 2 && (std::string(argv[1]) == "error-log" || std::string(argv[1]) == "log-path")) {
+        fs::path lp = GetErrorLogPath();
+        std::cout << "  错误日志文件：" << lp.string() << "\n";
+        std::string tail = ReadLogTailLines(lp, 30);
+        if (tail.empty()) {
+            std::cout << "  （当前暂无记录）\n";
+        } else {
+            std::cout << "  ------------------------------------------------------------\n" << tail;
+        }
+        return 0;
+    }
     if (argc >= 2 && (std::string(argv[1]) == "repair-acr-models" || std::string(argv[1]) == "reset-acr-models")) {
+        LogSessionBanner("CLI:repair-acr-models");
         RunMacAcrModelRepairCore([](const std::string& tag, const std::string& text, bool) {
+            if (tag == "ERROR" || tag == "FAIL") LogError("CLI", text);
+            else if (tag == "WARN") LogWarn("CLI", text);
             std::cout << "  [" << tag << "] " << text << "\n";
         }, nullptr);
         return 0;
     }
+
+    LogSessionBanner("GUI");
 
     @autoreleasepool {
         NSApplication* app = [NSApplication sharedApplication];

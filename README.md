@@ -137,8 +137,11 @@ rules:
 & '.\Adobe Tools.exe' export-mihomo
 & '.\Adobe Tools.exe' export-mihomo-ai
 
-# 运行内置 24 项自检（hosts + 自动更新 + GitHub 代理 + Mihomo + 防断网 + AI 模式 + 状态持久化 + ACR 模型修复）
+# 运行内置 27 项自检（hosts + 自动更新 + GitHub 代理 + Mihomo + 防断网 + AI 模式 + 状态持久化 + ACR 模型修复 + 错误日志 + 第三方插件防误伤）
 & '.\Adobe Tools.exe' selftest
+
+# 查看持久化错误日志路径与最近记录
+& '.\Adobe Tools.exe' error-log
 ```
 
 ## 自己编译
@@ -180,10 +183,10 @@ chmod +x macos/build-macos.sh
     └── release.yml              打 tag 自动构建并发布 Release
 ```
 
-## 本地备份和配置文件位置
+## 本地备份、配置与错误日志位置
 
-- **Windows**：`C:\ProgramData\ZakaAdobeNetworkBlock\`（包含 `hosts.original`、`state.json`、`cloud-domains.txt`、`mode.txt`、`update-config.json` 和 WebView2 缓存，可在软件底栏点「状态目录」直接打开）
-- **macOS**：`/usr/local/var/zaka-adobe-block/` 与 `~/Library/Application Support/AdobeTools/`
+- **Windows**：`C:\ProgramData\ZakaAdobeNetworkBlock\`（包含 `hosts.original`、`state.json`、`cloud-domains.txt`、`mode.txt`、`update-config.json`、WebView2 缓存以及 `logs\error.log` 持久化错误日志，不可写时自动回退至 `%LOCALAPPDATA%\AdobeTools\logs\error.log`；可在软件底栏点「状态目录」或在日志抽屉中点「打开错误日志」直接查看）
+- **macOS**：`/usr/local/var/zaka-adobe-block/` 与 `~/Library/Application Support/AdobeTools/`（持久化错误日志位于 `~/Library/Application Support/AdobeTools/logs/error.log`，超过 2 MB 自动轮转为 `error.log.1`）
 
 ## 常见问题
 
@@ -193,6 +196,8 @@ chmod +x macos/build-macos.sh
   - 先确保右上角已切换到 **「AI 插件兼容」** 模式并点一次应用（如果启用了 Mihomo/Clash 代理防侧漏，请从「域名 → Mihomo 防侧漏规则集」重新导出 AI 插件兼容模式规则，避免拦截 `Photoshop.exe`、`oobesaas.adobe.com`、`cr.adobe.com` 与 `adobe.io`）。
   - 完全退出 Photoshop / Bridge / Lightroom，点击首页底栏 **「ACR修复」** 安全备份并重置损坏的本地 `ModelZoo` 模型缓存目录（Windows：`%APPDATA%\Adobe\CameraRaw\ModelZoo`，macOS：`~/Library/Application Support/Adobe/CameraRaw/ModelZoo`）。
   - 重新打开 Photoshop 进入 Camera Raw，点击右上角 **`...` →「AI 模型下载...」**（国内直连若超时或卡 99%，建议配合稳定代理并反复点击暂停/继续触发续传）。
+- **还原改动后，新版像素蛋糕（PixCake）偶尔打不开、后台有残留进程怎么办？**
+  - 先用任务管理器（Windows）或活动监视器（macOS）彻底结束所有残留的 `PixCake` / `像素蛋糕` 后台进程再重新打开（一般无需重启电脑）。新版工具已内置保护第三方插件目录（`Plug-ins` / `CEP` / `UXP`）与 `PixCake` 进程不被误拦，同时修复了 Windows hosts 写入 `::1` 污染 IPv6 本地回环及 macOS 防火墙自定义路径漏解封的问题；若之前使用旧版导致异常，点一次底栏 **「网络急救」** 即可自动清理修复。
 - **AI 插件或扩展面板提示“无网络”怎么办？**
   - 在首页右上角切换到 **「AI 插件兼容」**，去「域名」页同步一次云端防弹窗库，再回首页点应用并重启 PS/PR/AE；若仍异常可点底栏 **「网络急救」**。
 - **Adobe 更新完又开始弹窗？**

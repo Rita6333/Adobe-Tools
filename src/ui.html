@@ -289,6 +289,21 @@
   .tb-icon-btn.has-update .tb-update-dot {
     display: block;
   }
+  .tb-error-dot {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--crimson-bright);
+    box-shadow: 0 0 0 2px var(--canvas);
+    display: none;
+    animation: dotBreath 1.8s ease-in-out infinite;
+  }
+  .tb-icon-btn.has-error .tb-error-dot {
+    display: block;
+  }
   .tb-icon-btn.checking svg {
     animation: orbSpin 1s linear infinite;
   }
@@ -1508,6 +1523,86 @@
     color: var(--ink);
   }
 
+  .drawer-subbar {
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .drawer-filter-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--seg-track);
+    border: 1px solid var(--border);
+  }
+
+  .drawer-filter-btn {
+    height: 24px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: background-color 0.16s ease, color 0.16s ease;
+  }
+  .drawer-filter-btn:hover { color: var(--ink); }
+  .drawer-filter-btn.active {
+    background: var(--seg-active-bg);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-pill);
+  }
+  .drawer-filter-badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 0 5px;
+    border-radius: 99px;
+    background: var(--crimson-soft);
+    color: var(--crimson);
+    display: none;
+  }
+  .drawer-filter-badge.show { display: inline-block; }
+
+  .drawer-log-path {
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--ink-muted);
+    flex-shrink: 0;
+  }
+  .drawer-log-path-text {
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    cursor: pointer;
+  }
+  .drawer-log-path-text:hover {
+    color: var(--ink);
+    text-decoration: underline;
+  }
+
   .drawer-body {
     flex: 1;
     min-height: 0;
@@ -1523,15 +1618,28 @@
     display: flex;
     align-items: baseline;
     gap: 8px;
-    padding: 4px 4px;
+    padding: 4px 6px;
     border-bottom: 1px solid var(--border);
     animation: logSlideIn 0.22s cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
   .log-row:last-child { border-bottom: 0; }
+  .log-row.is-error {
+    background: var(--crimson-soft);
+    border-radius: 6px;
+    border-bottom-color: transparent;
+    margin-bottom: 2px;
+  }
+  .log-row.is-warn {
+    background: var(--amber-soft);
+    border-radius: 6px;
+    border-bottom-color: transparent;
+    margin-bottom: 2px;
+  }
   .log-ts { color: var(--ink-muted); font-size: 11px; flex-shrink: 0; }
   .log-tag { font-weight: 700; font-size: 10.5px; flex-shrink: 0; }
   .log-tag.PASS, .log-tag.OK, .log-tag.DONE { color: var(--emerald); }
-  .log-tag.WARN, .log-tag.FAIL { color: var(--amber); }
+  .log-tag.WARN { color: var(--amber); }
+  .log-tag.ERROR, .log-tag.FAIL { color: var(--crimson); }
   .log-tag.STEP, .log-tag.INFO { color: var(--ink-secondary); }
   .log-txt { color: var(--ink); word-break: break-all; }
 
@@ -2058,8 +2166,9 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="8.5 11.5 12 8 15.5 11.5"/><line x1="12" y1="16" x2="12" y2="8"/></svg>
         <span id="dotTbUpdate" class="tb-update-dot"></span>
       </button>
-      <button class="tb-icon-btn" type="button" title="执行日志与自检" onclick="toggleDrawer(true)">
+      <button id="btnLogDrawerIcon" class="tb-icon-btn" type="button" title="执行日志、错误日志与自检" onclick="toggleDrawer(true)">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span id="dotTbError" class="tb-error-dot"></span>
       </button>
       <button id="btnThemeToggle" class="tb-icon-btn" type="button" title="切换浅色 / 深色主题" onclick="toggleTheme(event)">
         <svg id="iconTheme" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
@@ -2240,7 +2349,7 @@
           <button class="footer-action-link" type="button" title="备份并重置 Camera Raw AI 选区模型缓存 (ModelZoo)，并检查放行模型下载域名" onclick="triggerAcrModelRepair()">ACR修复</button>
           <button class="footer-action-link" type="button" title="自动检查并修复断网异常规则、默认出站策略与 DNS 残留" onclick="triggerNetworkRepair()">网络急救</button>
           <button class="footer-action-link" type="button" onclick="openUpdateModal()">检查更新</button>
-          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">24项自检</button>
+          <button class="footer-action-link" type="button" onclick="triggerSelfTest()">27项自检</button>
           <button class="footer-action-link" type="button" onclick="sendCmd('openStateDir')">状态目录</button>
           <button class="footer-action-link" type="button" onclick="toggleDrawer(true)">执行日志</button>
         </div>
@@ -2367,17 +2476,31 @@
 <div id="drawerBackdrop" class="drawer-backdrop" onclick="toggleDrawer(false)"></div>
 <aside id="drawerPanel" class="drawer-panel">
   <div class="drawer-head">
-    <h3>执行日志与内置自检</h3>
+    <h3>执行日志、错误日志与自检</h3>
     <button class="tb-icon-btn" type="button" onclick="toggleDrawer(false)">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
     </button>
   </div>
+  <div class="drawer-subbar">
+    <div class="drawer-filter-pills">
+      <button id="logFilterAll" class="drawer-filter-btn active" type="button" onclick="setLogFilter('all')">全部</button>
+      <button id="logFilterErrors" class="drawer-filter-btn" type="button" onclick="setLogFilter('errors')">仅错误与警告 <span id="logErrorCountBadge" class="drawer-filter-badge">0</span></button>
+    </div>
+    <div style="display:flex; gap:5px; flex-shrink:0;">
+      <button class="proxy-mini-btn" type="button" title="用系统默认编辑器打开持久化错误日志文件 error.log" onclick="openErrorLogFile()">打开错误日志</button>
+      <button class="proxy-mini-btn" type="button" title="清空持久化 error.log 文件内容" onclick="clearPersistedErrorLog()">清空文件</button>
+    </div>
+  </div>
+  <div class="drawer-log-path">
+    <span id="txtErrorLogPath" class="drawer-log-path-text" title="点击打开错误日志所在目录" onclick="openErrorLogDir()">error.log 加载中...</span>
+    <span id="txtErrorLogSize" style="font-family:var(--font-mono); flex-shrink:0;">0 B</span>
+  </div>
   <div id="logContainer" class="drawer-body"></div>
   <div class="drawer-foot">
     <div style="display:flex; gap:6px; flex-wrap:wrap;">
-      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">24 项自检</button>
-      <button class="btn btn-ghost btn-sm" type="button" onclick="triggerNetworkRepair()">网络急救</button>
-      <button class="btn btn-ghost btn-sm" type="button" title="安全备份并重置 Camera Raw ModelZoo 模型缓存，并检查放行模型下载域名" onclick="triggerAcrModelRepair()">ACR 模型修复</button>
+      <button id="btnDrawerSelfTest" class="btn btn-ghost btn-sm" type="button" onclick="triggerSelfTest()">27 项自检</button>
+      <button id="btnDrawerRepair" class="btn btn-ghost btn-sm" type="button" onclick="triggerNetworkRepair()">网络急救</button>
+      <button id="btnDrawerAcr" class="btn btn-ghost btn-sm" type="button" title="安全备份并重置 Camera Raw ModelZoo 模型缓存，并检查放行模型下载域名" onclick="triggerAcrModelRepair()">ACR 模型修复</button>
     </div>
     <div style="display:flex; gap:6px; flex-shrink:0;">
       <button class="btn btn-ghost btn-sm" type="button" onclick="copyLogs()">复制</button>
@@ -2512,7 +2635,13 @@
   let aiPluginMode = false;
   let aiModeInitializedFromHost = false;
   let customDomainsDirty = false;
+  let uiBusy = false;
   let toastTimer = null;
+  let logEntries = [];
+  let logFilterMode = "all";
+  let unreadErrorCount = 0;
+  let errorLogPath = "";
+  let errorLogSize = 0;
   let updateState = null;
   let updateConfig = {
     autoCheck: true,
@@ -2591,10 +2720,21 @@
       showToast("请输入有效的 HTTPS 镜像地址，例如 https://gh-proxy.com/");
       return;
     }
+    if (/[\s"'<>@]/.test(raw)) {
+      showToast("自定义镜像地址包含非法字符或空格");
+      return;
+    }
     let normalized = raw;
     if (!/^https?:\/\//i.test(normalized)) normalized = "https://" + normalized;
     normalized = normalized.replace(/\/+$/, "");
-    if (!/^https:\/\//i.test(normalized) && !/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(normalized)) {
+    let parsedUrl = null;
+    try { parsedUrl = new URL(normalized); } catch {}
+    if (!parsedUrl || !parsedUrl.hostname || (!parsedUrl.hostname.includes(".") && parsedUrl.hostname !== "localhost")) {
+      showToast("请输入合法的 HTTPS 镜像域名，例如 https://gh-proxy.com");
+      return;
+    }
+    const isLoopback = parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost";
+    if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
       showToast("出于安全考虑，自定义镜像仅支持 HTTPS 地址");
       return;
     }
@@ -2988,6 +3128,10 @@
   }
 
   function triggerRefresh() {
+    if (uiBusy) {
+      showToast("当前有任务正在执行，请稍候");
+      return;
+    }
     const ic = document.getElementById("iconRefresh");
     if (ic) {
       ic.classList.remove("spin-once");
@@ -3114,6 +3258,11 @@
   function toggleDrawer(open) {
     document.getElementById("drawerBackdrop").classList.toggle("open", open);
     document.getElementById("drawerPanel").classList.toggle("open", open);
+    if (open) {
+      unreadErrorCount = 0;
+      const btn = document.getElementById("btnLogDrawerIcon");
+      if (btn) btn.classList.remove("has-error");
+    }
   }
 
   function switchTab(idx) {
@@ -3156,14 +3305,16 @@
   }
 
   function setBusy(busy, statusText) {
-    ["btnApply", "btnRevert", "orbBtn", "btnSyncCloudDomains", "modeBtnStrict", "modeBtnAi"].forEach(id => {
+    uiBusy = !!busy;
+    ["btnApply", "btnRevert", "orbBtn", "btnRefresh", "btnSyncCloudDomains", "modeBtnStrict", "modeBtnAi",
+     "btnDrawerSelfTest", "btnDrawerRepair", "btnDrawerAcr"].forEach(id => {
       const el = document.getElementById(id);
-      if (el) el.disabled = busy;
+      if (el) el.disabled = uiBusy;
     });
-    document.getElementById("heroCard").classList.toggle("busy", busy);
+    document.getElementById("heroCard").classList.toggle("busy", uiBusy);
     const wrap = document.getElementById("heroProgressWrap");
-    wrap.classList.toggle("visible", busy);
-    if (busy && statusText) {
+    wrap.classList.toggle("visible", uiBusy);
+    if (uiBusy && statusText) {
       document.getElementById("heroDesc").textContent = statusText;
     }
   }
@@ -3192,6 +3343,7 @@
   }
 
   function triggerApply() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     setBusy(true, aiPluginMode ? "正在应用 AI 插件兼容防弹窗策略..." : "正在建立三层断网拦截...");
     sendCmd("apply", {
       skipHosts: !document.getElementById("chkHosts").checked,
@@ -3202,33 +3354,40 @@
   }
 
   function triggerRevert() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     setBusy(true, "正在还原全部拦截配置...");
     sendCmd("revert");
   }
 
   function triggerNetworkRepair() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     toggleDrawer(true);
     setBusy(true, "正在执行网络诊断与急救...");
     sendCmd("repairNetwork");
   }
 
   function triggerAcrModelRepair() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     toggleDrawer(true);
     setBusy(true, "正在诊断并修复 Camera Raw AI 选区模型缓存...");
     sendCmd("repairAcrModels");
   }
 
   function triggerSelfTest() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     toggleDrawer(true);
+    setBusy(true, "正在运行内置 27 项自检...");
     sendCmd("selftest");
   }
 
   function triggerSyncCloudDomains() {
+    if (uiBusy) { showToast("当前有任务正在执行，请稍候"); return; }
     const btn = document.getElementById("btnSyncCloudDomains");
     if (btn) {
       btn.disabled = true;
       btn.textContent = "同步中...";
     }
+    setBusy(true, "正在同步云端防弹窗域名库...");
     sendCmd("syncCloudDomains");
   }
 
@@ -3236,34 +3395,163 @@
     const content = document.getElementById("txtCustomDomains").value;
     customDomainsDirty = false;
     sendCmd("saveDomains", { content });
-    showToast("自定义域名已保存至 adobe-domains.txt");
   }
 
   function locateExe(path) {
     sendCmd("locateFile", { path });
   }
 
-  function appendLog(tag, text) {
-    const box = document.getElementById("logContainer");
-    const ts = new Date().toTimeString().slice(0, 8);
+  function copyTextToClipboard(text, successMsg) {
+    const str = String(text || "");
+    const fallbackCopy = () => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = str;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          showToast(successMsg);
+          return true;
+        }
+      } catch (e) {
+        reportClientError("Clipboard", e && e.message ? e.message : String(e), e && e.stack);
+      }
+      showToast("复制失败，请手动选中内容复制");
+      return false;
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(str)
+        .then(() => showToast(successMsg))
+        .catch(() => fallbackCopy());
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function isErrorOrWarnTag(tag) {
+    const t = String(tag || "").toUpperCase();
+    return t === "ERROR" || t === "FAIL" || t === "WARN";
+  }
+
+  function createLogRowElement(entry) {
     const row = document.createElement("div");
-    row.className = "log-row";
-    const t = (tag || "INFO").toUpperCase();
-    row.innerHTML = `<span class="log-ts">${ts}</span><span class="log-tag ${t}">${t}</span><span class="log-txt"></span>`;
-    row.querySelector(".log-txt").textContent = text;
-    box.appendChild(row);
+    const t = entry.tag;
+    const cls = (t === "ERROR" || t === "FAIL") ? " is-error" : (t === "WARN" ? " is-warn" : "");
+    row.className = "log-row" + cls;
+    row.innerHTML = `<span class="log-ts">${escapeHtml(entry.ts)}</span><span class="log-tag ${escapeAttr(t)}">${escapeHtml(t)}</span><span class="log-txt"></span>`;
+    row.querySelector(".log-txt").textContent = entry.text;
+    return row;
+  }
+
+  function updateLogFilterCounters() {
+    const errWarnCount = logEntries.filter(e => isErrorOrWarnTag(e.tag)).length;
+    const badge = document.getElementById("logErrorCountBadge");
+    if (badge) {
+      badge.textContent = String(errWarnCount);
+      badge.classList.toggle("show", errWarnCount > 0);
+    }
+  }
+
+  function setLogFilter(mode) {
+    logFilterMode = mode === "errors" ? "errors" : "all";
+    const bAll = document.getElementById("logFilterAll");
+    const bErr = document.getElementById("logFilterErrors");
+    if (bAll) bAll.classList.toggle("active", logFilterMode === "all");
+    if (bErr) bErr.classList.toggle("active", logFilterMode === "errors");
+    renderLogDrawer();
+  }
+
+  function renderLogDrawer() {
+    const box = document.getElementById("logContainer");
+    if (!box) return;
+    box.innerHTML = "";
+    const filtered = logFilterMode === "errors"
+      ? logEntries.filter(e => isErrorOrWarnTag(e.tag))
+      : logEntries;
+    if (filtered.length === 0) {
+      box.innerHTML = `<div style="padding:24px 8px; text-align:center; color:var(--ink-muted); font-family:var(--font-sans);">${
+        logFilterMode === "errors" ? "当前会话暂无错误或警告记录" : "暂无日志记录"
+      }</div>`;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    filtered.forEach(entry => frag.appendChild(createLogRowElement(entry)));
+    box.appendChild(frag);
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function appendLog(tag, text) {
+    const ts = new Date().toTimeString().slice(0, 8);
+    const t = String(tag || "INFO").toUpperCase();
+    const entry = { ts, tag: t, text: String(text || "") };
+    logEntries.push(entry);
+    if (logEntries.length > 500) {
+      logEntries.splice(0, logEntries.length - 500);
+    }
+    updateLogFilterCounters();
+
+    const drawerOpen = document.getElementById("drawerPanel")?.classList.contains("open");
+    if ((t === "ERROR" || t === "FAIL") && !drawerOpen) {
+      unreadErrorCount++;
+      const btn = document.getElementById("btnLogDrawerIcon");
+      if (btn) btn.classList.add("has-error");
+    }
+
+    const box = document.getElementById("logContainer");
+    if (!box) return;
+    if (logFilterMode === "errors" && !isErrorOrWarnTag(t)) return;
+    if (box.children.length === 1 && !box.firstElementChild.classList.contains("log-row")) {
+      box.innerHTML = "";
+    }
+    box.appendChild(createLogRowElement(entry));
     box.scrollTop = box.scrollHeight;
   }
 
   function clearLogs() {
-    document.getElementById("logContainer").innerHTML = "";
+    logEntries = [];
+    unreadErrorCount = 0;
+    const btn = document.getElementById("btnLogDrawerIcon");
+    if (btn) btn.classList.remove("has-error");
+    updateLogFilterCounters();
+    renderLogDrawer();
   }
 
   function copyLogs() {
-    const lines = Array.from(document.querySelectorAll("#logContainer .log-row"))
-      .map(el => el.innerText.replace(/\s+/g, " ").trim())
-      .join("\r\n");
-    navigator.clipboard.writeText(lines).then(() => showToast("日志已复制到剪贴板"));
+    const list = logFilterMode === "errors"
+      ? logEntries.filter(e => isErrorOrWarnTag(e.tag))
+      : logEntries;
+    if (list.length === 0) {
+      showToast("当前没有可复制的日志");
+      return;
+    }
+    const lines = list.map(e => `${e.ts} [${e.tag}] ${e.text}`).join("\r\n");
+    copyTextToClipboard(lines, "日志已复制到剪贴板");
+  }
+
+  function openErrorLogFile() {
+    sendCmd("openErrorLog");
+  }
+
+  function openErrorLogDir() {
+    sendCmd("openLogDir");
+  }
+
+  function clearPersistedErrorLog() {
+    sendCmd("clearErrorLog");
+  }
+
+  function reportClientError(source, message, stack) {
+    const msg = String(message || "Unknown UI error");
+    const stk = String(stack || "");
+    appendLog("ERROR", `[${source}] ${msg}`);
+    sendCmd("logClientError", { source, message: msg, stack: stk });
   }
 
   const mihomoDomainSuffixes = [
@@ -3327,13 +3615,14 @@
   function parseCustomDomainsList() {
     const el = document.getElementById("txtCustomDomains");
     if (!el) return [];
+    const ignored = new Set(["localhost", "localhost.localdomain", "127.0.0.1", "::1", "0.0.0.0"]);
     const out = [];
     String(el.value || "").split(/\r?\n/).forEach(line => {
-      const t = line.trim();
-      if (!t || t.startsWith("#")) return;
-      const parts = t.split(/\s+/);
+      const noComment = line.split("#")[0].trim();
+      if (!noComment) return;
+      const parts = noComment.split(/\s+/);
       const last = (parts[parts.length - 1] || "").trim().toLowerCase();
-      if (last && !last.startsWith("#")) out.push(last);
+      if (last && !last.startsWith("#") && !ignored.has(last)) out.push(last);
     });
     return out;
   }
@@ -3532,12 +3821,12 @@
 
   function copyMihomoSubscribeUrl() {
     const url = getActiveMihomoSubscribeUrl();
-    navigator.clipboard.writeText(url).then(() => showToast("已复制 GitHub 规则集订阅链接"));
+    copyTextToClipboard(url, "已复制 GitHub 规则集订阅链接");
   }
 
   function copyMihomoContent() {
     const txt = document.getElementById("txtMihomoPreview").value;
-    navigator.clipboard.writeText(txt).then(() => showToast("已复制当前 Mihomo 规则内容"));
+    copyTextToClipboard(txt, "已复制当前 Mihomo 规则内容");
   }
 
   function exportMihomoRules() {
@@ -3705,6 +3994,20 @@
       document.getElementById("btnClearPaths").style.display = "none";
     }
 
+    if (typeof s.errorLogPath === "string" && s.errorLogPath) {
+      errorLogPath = s.errorLogPath;
+      const lpEl = document.getElementById("txtErrorLogPath");
+      if (lpEl) {
+        lpEl.textContent = errorLogPath;
+        lpEl.title = `持久化错误日志：${errorLogPath}（点击打开所在目录）`;
+      }
+    }
+    if (typeof s.errorLogSize === "number") {
+      errorLogSize = s.errorLogSize;
+      const szEl = document.getElementById("txtErrorLogSize");
+      if (szEl) szEl.textContent = formatBytes(errorLogSize);
+    }
+
     if (typeof s.customDomainsText === "string") {
       const domEl = document.getElementById("txtCustomDomains");
       if (domEl && !customDomainsDirty && document.activeElement !== domEl) {
@@ -3768,13 +4071,31 @@
   }
 
   function handleHostMessage(rawData) {
-    const msg = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+    let msg = null;
+    try {
+      msg = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+    } catch (e) {
+      reportClientError("IPC", "解析宿主消息失败: " + (e && e.message ? e.message : String(e)), e && e.stack);
+      return;
+    }
     if (!msg) return;
     if (msg.type === "status") {
       updateStatusUI(msg.data);
     } else if (msg.type === "log") {
       appendLog(msg.tag, msg.text);
       if (msg.tag === "DONE") showToast(msg.text.slice(0, 28));
+      else if (msg.tag === "ERROR") showToast("发生错误，详情已写入错误日志");
+    } else if (msg.type === "busy") {
+      showToast(msg.message || "当前有其他任务正在执行，请稍候");
+    } else if (msg.type === "domainsSaved") {
+      if (msg.ok) {
+        showToast("自定义域名已保存至 adobe-domains.txt");
+      } else {
+        customDomainsDirty = true;
+        showToast("保存自定义域名失败：" + (msg.error || "请查看错误日志"));
+      }
+    } else if (msg.type === "errorLogCleared") {
+      if (msg.ok) showToast("持久化错误日志文件已清空");
     } else if (msg.type === "progress") {
       document.getElementById("heroProgressBar").style.width = `${msg.percent}%`;
       if (msg.percent > 0 && msg.percent < 100 && msg.text) {
@@ -3796,6 +4117,20 @@
       showToast(`已同步 ${msg.count || 0} 条云端防弹窗域名，点「重新应用拦截」生效`);
     }
   }
+
+  window.addEventListener("error", e => {
+    const loc = e && e.filename ? `${e.filename}:${e.lineno || 0}:${e.colno || 0}` : "window";
+    const msg = (e && e.message ? e.message : "Script error") + ` (${loc})`;
+    const stk = e && e.error && e.error.stack ? e.error.stack : "";
+    reportClientError("WindowError", msg, stk);
+  });
+
+  window.addEventListener("unhandledrejection", e => {
+    const reason = e && e.reason;
+    const msg = reason && reason.message ? reason.message : String(reason || "Unhandled promise rejection");
+    const stk = reason && reason.stack ? reason.stack : "";
+    reportClientError("PromiseRejection", msg, stk);
+  });
 
   window.addEventListener("keydown", e => {
     if (e.key === "Escape") {

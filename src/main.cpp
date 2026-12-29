@@ -26,9 +26,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -600,12 +603,29 @@ static fs::path GetAppDir() {
     return fs::path(buf).parent_path();
 }
 
+static fs::path GetCurrentExePath() {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+    return fs::path(buf);
+}
+
 static fs::path GetStateDir() {
     wchar_t buf[MAX_PATH] = {0};
     if (GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH) > 0) {
         return fs::path(buf) / L"ZakaAdobeNetworkBlock";
     }
     return fs::path(L"C:\\ProgramData\\ZakaAdobeNetworkBlock");
+}
+
+static fs::path GetLocalFallbackDir() {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2) > 0) {
+        return fs::path(buf) / L"AdobeTools";
+    }
+    if (GetTempPathW(MAX_PATH * 2, buf) > 0) {
+        return fs::path(buf) / L"AdobeTools";
+    }
+    return GetAppDir();
 }
 
 static fs::path GetStateFilePath() { return GetStateDir() / L"state.json"; }
@@ -634,6 +654,319 @@ static bool IsRunningAsAdmin() {
     return isAdmin == TRUE;
 }
 
+// ============================================================================
+// Persistent Error Logging Engine & RAII Helpers
+// ============================================================================
+
+struct ScopedComInit {
+    bool initialized = false;
+    explicit ScopedComInit(DWORD coInit = COINIT_MULTITHREADED) {
+        HRESULT hr = CoInitializeEx(nullptr, coInit);
+        initialized = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedComInit() {
+        if (initialized) CoUninitialize();
+    }
+    ScopedComInit(const ScopedComInit&) = delete;
+    ScopedComInit& operator=(const ScopedComInit&) = delete;
+};
+
+struct ScopedAtomicReset {
+    std::atomic<bool>& flag;
+    explicit ScopedAtomicReset(std::atomic<bool>& f) : flag(f) {}
+    ~ScopedAtomicReset() { flag.store(false); }
+    ScopedAtomicReset(const ScopedAtomicReset&) = delete;
+    ScopedAtomicReset& operator=(const ScopedAtomicReset&) = delete;
+};
+
+static std::string CurrentTimeWithMs() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return std::string(buf);
+}
+
+static std::string FormatWin32Error(DWORD code) {
+    if (code == 0) return "Win32=0";
+    LPWSTR msgBuf = nullptr;
+    DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR)&msgBuf, 0, nullptr);
+    std::string detail;
+    if (len > 0 && msgBuf) {
+        detail = Trim(WideToUtf8(std::wstring(msgBuf, len)));
+        LocalFree(msgBuf);
+    }
+    std::string res = "Win32=" + std::to_string(code);
+    if (!detail.empty()) res += " (" + detail + ")";
+    return res;
+}
+
+static std::string FormatHResult(HRESULT hr) {
+    char hexBuf[20];
+    std::snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", static_cast<unsigned long>(hr));
+    std::string res(hexBuf);
+    LPWSTR msgBuf = nullptr;
+    DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, static_cast<DWORD>(hr), MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (LPWSTR)&msgBuf, 0, nullptr);
+    if (len > 0 && msgBuf) {
+        std::string detail = Trim(WideToUtf8(std::wstring(msgBuf, len)));
+        LocalFree(msgBuf);
+        if (!detail.empty()) res += " (" + detail + ")";
+    }
+    return res;
+}
+
+static bool IsValidUtf8String(const std::string& s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c <= 0x7F) {
+            i++;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (i + 1 >= s.size() || (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80) return false;
+            if (c < 0xC2) return false;
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if (i + 2 >= s.size() ||
+                (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80 ||
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0) != 0x80) return false;
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (i + 3 >= s.size() ||
+                (static_cast<unsigned char>(s[i + 1]) & 0xC0) != 0x80 ||
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0) != 0x80 ||
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0) != 0x80) return false;
+            if (c > 0xF4) return false;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string ConsoleBytesToUtf8(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (IsValidUtf8String(raw)) return raw;
+    UINT cp = GetOEMCP();
+    int wlen = MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    if (wlen <= 0) {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), nullptr, 0);
+    }
+    if (wlen <= 0) return raw;
+    std::wstring ws(wlen, L'\0');
+    MultiByteToWideChar(cp, 0, raw.data(), (int)raw.size(), &ws[0], wlen);
+    return WideToUtf8(ws);
+}
+
+static std::string SanitizeLogMessage(const std::string& msg) {
+    std::string out;
+    out.reserve(msg.size());
+    bool lastWasSpace = false;
+    for (size_t i = 0; i < msg.size(); ++i) {
+        char c = msg[i];
+        if (c == '\r') continue;
+        if (c == '\n') {
+            if (!out.empty() && !lastWasSpace) out += " | ";
+            lastWasSpace = true;
+        } else if (c == '\t') {
+            out += ' ';
+            lastWasSpace = true;
+        } else {
+            out += c;
+            lastWasSpace = false;
+        }
+    }
+    return Trim(out);
+}
+
+static bool IsDirectoryWritableW(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+    fs::path probe = dir / (L".write_probe_" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    std::ofstream ofs(probe, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    ofs << "ok";
+    ofs.close();
+    bool ok = ofs.good();
+    fs::remove(probe, ec);
+    return ok;
+}
+
+static std::mutex g_errorLogMutex;
+static fs::path g_cachedErrorLogPath;
+
+static fs::path GetErrorLogPath() {
+    std::lock_guard<std::mutex> lock(g_errorLogMutex);
+    if (!g_cachedErrorLogPath.empty()) return g_cachedErrorLogPath;
+    fs::path primaryDir = GetStateDir() / L"logs";
+    if (IsDirectoryWritableW(primaryDir)) {
+        g_cachedErrorLogPath = primaryDir / L"error.log";
+        return g_cachedErrorLogPath;
+    }
+    fs::path fallbackDir = GetLocalFallbackDir() / L"logs";
+    std::error_code ec;
+    fs::create_directories(fallbackDir, ec);
+    g_cachedErrorLogPath = fallbackDir / L"error.log";
+    return g_cachedErrorLogPath;
+}
+
+static bool WriteLogLineToPath(const fs::path& logPath, const std::string& level,
+                               const std::string& module, const std::string& message,
+                               size_t maxBytes = 2 * 1024 * 1024) {
+    try {
+        std::error_code ec;
+        if (logPath.has_parent_path()) {
+            fs::create_directories(logPath.parent_path(), ec);
+        }
+        if (fs::exists(logPath, ec)) {
+            auto sz = fs::file_size(logPath, ec);
+            if (!ec && sz >= maxBytes) {
+                fs::path rotated(logPath.wstring() + L".1");
+                fs::remove(rotated, ec);
+                fs::rename(logPath, rotated, ec);
+            }
+        }
+        std::ofstream ofs(logPath, std::ios::binary | std::ios::app);
+        if (!ofs) return false;
+        std::string lvl = level;
+        while (lvl.size() < 5) lvl += ' ';
+        std::string line = "[" + CurrentTimeWithMs() + "] [" + lvl + "] [" + module + "] " +
+                           SanitizeLogMessage(message) + "\r\n";
+        ofs.write(line.data(), (std::streamsize)line.size());
+        ofs.flush();
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+static std::string g_lastLoggedMsg;
+static std::chrono::steady_clock::time_point g_lastLoggedAt{};
+
+static void WriteErrorLog(const std::string& level, const std::string& module, const std::string& message) {
+    fs::path p = GetErrorLogPath();
+    std::string sanitized = SanitizeLogMessage(message);
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_errorLogMutex);
+    if ((module == "UI-Log" || module == "CLI") && sanitized == g_lastLoggedMsg &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - g_lastLoggedAt).count() < 500) {
+        return;
+    }
+    g_lastLoggedMsg = sanitized;
+    g_lastLoggedAt = now;
+    WriteLogLineToPath(p, level, module, sanitized);
+}
+
+static void LogError(const std::string& module, const std::string& message) {
+    WriteErrorLog("ERROR", module, message);
+}
+
+static void LogWarn(const std::string& module, const std::string& message) {
+    WriteErrorLog("WARN", module, message);
+}
+
+static void LogInfoFile(const std::string& module, const std::string& message) {
+    WriteErrorLog("INFO", module, message);
+}
+
+static uint64_t GetErrorLogFileSize() {
+    fs::path p = GetErrorLogPath();
+    std::error_code ec;
+    if (!fs::exists(p, ec)) return 0;
+    auto sz = fs::file_size(p, ec);
+    return ec ? 0 : static_cast<uint64_t>(sz);
+}
+
+static std::string ReadLogTailLines(const fs::path& logPath, size_t maxLines = 40) {
+    std::ifstream ifs(logPath, std::ios::binary);
+    if (!ifs) return "";
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (lines.size() > maxLines * 2) {
+            lines.erase(lines.begin(), lines.begin() + (lines.size() - maxLines));
+        }
+    }
+    size_t start = lines.size() > maxLines ? (lines.size() - maxLines) : 0;
+    std::ostringstream oss;
+    for (size_t i = start; i < lines.size(); ++i) {
+        oss << lines[i] << "\r\n";
+    }
+    return oss.str();
+}
+
+static bool ClearErrorLogFile() {
+    fs::path p = GetErrorLogPath();
+    std::lock_guard<std::mutex> lock(g_errorLogMutex);
+    try {
+        std::error_code ec;
+        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        std::string line = "[" + CurrentTimeWithMs() + "] [INFO ] [Logger] 错误日志已手动清空 (Adobe Tools v" +
+                           std::string(kAppVersion) + ")\r\n";
+        ofs.write(line.data(), (std::streamsize)line.size());
+        ofs.flush();
+        return ofs.good();
+    } catch (...) {
+        return false;
+    }
+}
+
+static void LogSessionBanner(const std::string& entryMode) {
+    std::ostringstream oss;
+    oss << "=== 启动 Adobe Tools v" << kAppVersion
+        << " | Platform=Windows"
+        << " | Mode=" << entryMode
+        << " | Admin=" << (IsRunningAsAdmin() ? "Yes" : "No")
+        << " | PID=" << GetCurrentProcessId()
+        << " | Exe=" << WideToUtf8(GetCurrentExePath().wstring())
+        << " ===";
+    LogInfoFile("App", oss.str());
+}
+
+static LONG WINAPI UnhandledSehCrashFilter(EXCEPTION_POINTERS* ep) {
+    char buf[160] = {0};
+    if (ep && ep->ExceptionRecord) {
+        std::snprintf(buf, sizeof(buf), "未捕获系统异常 code=0x%08lX addr=0x%p tid=%lu",
+                      static_cast<unsigned long>(ep->ExceptionRecord->ExceptionCode),
+                      ep->ExceptionRecord->ExceptionAddress,
+                      static_cast<unsigned long>(GetCurrentThreadId()));
+    } else {
+        std::snprintf(buf, sizeof(buf), "未捕获系统异常 (unknown record) tid=%lu",
+                      static_cast<unsigned long>(GetCurrentThreadId()));
+    }
+    LogError("Crash", buf);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void InstallCrashHandlers() {
+    SetUnhandledExceptionFilter(UnhandledSehCrashFilter);
+    std::set_terminate([]() {
+        std::string reason = "std::terminate 被触发（未捕获的 C++ 异常）";
+        if (auto eptr = std::current_exception()) {
+            try {
+                std::rethrow_exception(eptr);
+            } catch (const std::exception& e) {
+                reason = std::string("未捕获 C++ 异常: ") + e.what();
+            } catch (...) {
+                reason = "未捕获未知类型 C++ 异常";
+            }
+        }
+        LogError("Crash", reason);
+        std::abort();
+    });
+}
+
 static bool IsFirewallServiceRunning() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) return false;
@@ -651,20 +984,90 @@ static bool IsFirewallServiceRunning() {
     return running;
 }
 
-static int RunHiddenCommand(const std::wstring& cmdLine) {
+static int RunHiddenCommand(const std::wstring& cmdLine, std::string* outputOut = nullptr, DWORD timeoutMs = 15000) {
+    if (outputOut) outputOut->clear();
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    bool hasPipe = CreatePipe(&hRead, &hWrite, &sa, 0) != FALSE;
+    if (hasPipe) {
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
     STARTUPINFOW si = {sizeof(si)};
-    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.dwFlags = STARTF_USESHOWWINDOW | (hasPipe ? STARTF_USESTDHANDLES : 0);
     si.wShowWindow = SW_HIDE;
+    if (hasPipe) {
+        si.hStdOutput = hWrite;
+        si.hStdError = hWrite;
+        si.hStdInput = nullptr;
+    }
+
     PROCESS_INFORMATION pi = {0};
     std::wstring mutableCmd = cmdLine;
-    if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, hasPipe ? TRUE : FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        DWORD le = GetLastError();
+        if (hasPipe) {
+            CloseHandle(hWrite);
+            CloseHandle(hRead);
+        }
+        LogError("Process", "启动命令失败: " + WideToUtf8(cmdLine) + " (" + FormatWin32Error(le) + ")");
         return -1;
     }
-    WaitForSingleObject(pi.hProcess, 15000);
+    if (hasPipe) CloseHandle(hWrite);
+
+    std::string rawOut;
+    auto drainPipe = [&]() {
+        if (!hasPipe) return;
+        DWORD avail = 0;
+        char buf[4096];
+        while (PeekNamedPipe(hRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
+            DWORD readBytes = 0;
+            if (!ReadFile(hRead, buf, toRead, &readBytes, nullptr) || readBytes == 0) break;
+            if (rawOut.size() < 65536) {
+                rawOut.append(buf, std::min<size_t>(readBytes, 65536 - rawOut.size()));
+            }
+        }
+    };
+
+    auto tStart = std::chrono::steady_clock::now();
+    bool timedOut = false;
+    while (true) {
+        drainPipe();
+        DWORD wr = WaitForSingleObject(pi.hProcess, 15);
+        if (wr == WAIT_OBJECT_0) break;
+        if (wr == WAIT_FAILED) break;
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - tStart).count();
+        if (elapsedMs >= (long long)timeoutMs) {
+            timedOut = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            break;
+        }
+    }
+    drainPipe();
+
     DWORD exitCode = 0;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
+    if (!timedOut) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    if (hasPipe) CloseHandle(hRead);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+
+    std::string utf8Out = Trim(ConsoleBytesToUtf8(rawOut));
+    if (outputOut) *outputOut = utf8Out;
+
+    if (timedOut) {
+        LogError("Process", "命令执行超时 (" + std::to_string(timeoutMs) + "ms): " + WideToUtf8(cmdLine) +
+                 (utf8Out.empty() ? "" : (" | 输出: " + utf8Out.substr(0, 300))));
+        return -2;
+    }
     return (int)exitCode;
 }
 
@@ -706,23 +1109,54 @@ static std::string ReadFileUtf8(const fs::path& p) {
     return DecodeTextBytesToUtf8(oss.str());
 }
 
-static bool WriteFileUtf8(const fs::path& p, const std::string& content) {
+static bool WriteFileUtf8(const fs::path& p, const std::string& content, std::string* errDetailOut = nullptr) {
     try {
-        if (p.has_parent_path() && !fs::exists(p.parent_path())) {
-            fs::create_directories(p.parent_path());
+        std::error_code ec;
+        if (p.has_parent_path() && !fs::exists(p.parent_path(), ec)) {
+            fs::create_directories(p.parent_path(), ec);
+            if (ec) {
+                std::string d = "创建目录失败 (" + std::to_string(ec.value()) + ": " + ec.message() + ")";
+                if (errDetailOut) *errDetailOut = d;
+                LogError("FileIO", "写入失败 " + WideToUtf8(p.wstring()) + " — " + d);
+                return false;
+            }
         }
-        if (fs::exists(p)) {
+        if (fs::exists(p, ec)) {
             DWORD attr = GetFileAttributesW(p.wstring().c_str());
             const DWORD kBlockingAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & kBlockingAttrs)) {
-                SetFileAttributesW(p.wstring().c_str(), attr & ~kBlockingAttrs);
+                if (!SetFileAttributesW(p.wstring().c_str(), attr & ~kBlockingAttrs)) {
+                    DWORD le = GetLastError();
+                    LogWarn("FileIO", "解除文件保护属性失败: " + WideToUtf8(p.wstring()) + " (" + FormatWin32Error(le) + ")");
+                }
             }
         }
+        SetLastError(0);
         std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-        if (!ofs) return false;
+        if (!ofs) {
+            DWORD le = GetLastError();
+            std::string d = le != 0 ? FormatWin32Error(le) : "无法打开文件进行写入";
+            if (errDetailOut) *errDetailOut = d;
+            LogError("FileIO", "打开文件写入失败: " + WideToUtf8(p.wstring()) + " (" + d + ")");
+            return false;
+        }
         ofs.write(content.data(), (std::streamsize)content.size());
-        return ofs.good();
+        ofs.flush();
+        if (!ofs.good()) {
+            DWORD le = GetLastError();
+            std::string d = le != 0 ? FormatWin32Error(le) : "写入数据流失败";
+            if (errDetailOut) *errDetailOut = d;
+            LogError("FileIO", "写入文件内容失败: " + WideToUtf8(p.wstring()) + " (" + d + ")");
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        if (errDetailOut) *errDetailOut = e.what();
+        LogError("FileIO", "写入异常: " + WideToUtf8(p.wstring()) + " (" + e.what() + ")");
+        return false;
     } catch (...) {
+        if (errDetailOut) *errDetailOut = "未知写入异常";
+        LogError("FileIO", "写入发生未知异常: " + WideToUtf8(p.wstring()));
         return false;
     }
 }
@@ -788,8 +1222,9 @@ static size_t ParseCloudDomainsText(const std::string& text, std::set<std::strin
 }
 
 static size_t CountCloudDomainsCached() {
+    std::error_code ec;
     fs::path cp = GetCloudDomainsPath();
-    if (!fs::exists(cp)) return 0;
+    if (!fs::exists(cp, ec)) return 0;
     std::set<std::string> s;
     return ParseCloudDomainsText(ReadFileUtf8(cp), s);
 }
@@ -799,12 +1234,13 @@ static std::vector<std::string> GetAdobeDomains() {
     for (const auto& d : kBuiltInDomains) {
         uniqueDomains.insert(ToLowerAscii(Trim(d)));
     }
+    std::error_code ec;
     fs::path cloudPath = GetCloudDomainsPath();
-    if (fs::exists(cloudPath)) {
+    if (fs::exists(cloudPath, ec)) {
         ParseCloudDomainsText(ReadFileUtf8(cloudPath), uniqueDomains);
     }
     fs::path customPath = GetCustomDomainsPath();
-    if (fs::exists(customPath)) {
+    if (fs::exists(customPath, ec)) {
         std::istringstream iss(ReadFileUtf8(customPath));
         std::string line;
         while (std::getline(iss, line)) {
@@ -977,17 +1413,18 @@ static std::string BuildHostsBlock(const std::vector<std::string>& domains) {
     if (clean.size() <= 200) {
         for (const auto& d : clean) {
             oss << "0.0.0.0 " << d << "\r\n";
-            oss << "::1 " << d << "\r\n";
+            oss << ":: " << d << "\r\n";
         }
     } else {
         // Compact 9-hosts-per-line RFC packing so Windows Dnscache parses 7500+ cloud domains instantaneously without stalling DNS
+        // Use "::" (unspecified sinkhole) instead of "::1" (loopback) so IPv6 localhost/reverse-DNS is never polluted for local-server apps like PixCake
         const size_t kPerLine = 9;
         for (size_t i = 0; i < clean.size(); i += kPerLine) {
             size_t end = std::min(clean.size(), i + kPerLine);
             oss << "0.0.0.0";
             for (size_t j = i; j < end; ++j) oss << " " << clean[j];
             oss << "\r\n";
-            oss << "::1";
+            oss << "::";
             for (size_t j = i; j < end; ++j) oss << " " << clean[j];
             oss << "\r\n";
         }
@@ -1010,37 +1447,62 @@ static std::string ApplyHostsToString(const std::string& existingContent, const 
 static bool ApplySystemHosts(const std::vector<std::string>& domains, std::string* errOut = nullptr) {
     fs::path hostsPath = GetSystemHostsPath();
     fs::path backupPath = GetHostsBackupPath();
-    try {
-        if (!fs::exists(GetStateDir())) fs::create_directories(GetStateDir());
-        if (fs::exists(hostsPath) && !fs::exists(backupPath)) {
-            fs::copy_file(hostsPath, backupPath, fs::copy_options::none);
-        }
-    } catch (...) {}
+    std::error_code ec;
+    if (!fs::exists(GetStateDir(), ec)) {
+        fs::create_directories(GetStateDir(), ec);
+        if (ec) LogWarn("Hosts", "创建状态目录失败: " + WideToUtf8(GetStateDir().wstring()) + " (" + ec.message() + ")");
+    }
+    if (fs::exists(hostsPath, ec) && !fs::exists(backupPath, ec)) {
+        fs::copy_file(hostsPath, backupPath, fs::copy_options::none, ec);
+        if (ec) LogWarn("Hosts", "备份原始 hosts 失败: " + ec.message());
+    }
 
     std::string current = ReadFileUtf8(hostsPath);
     std::string updated = ApplyHostsToString(current, domains);
-    if (!WriteFileUtf8(hostsPath, updated)) {
-        if (errOut) *errOut = "无法写入 hosts 文件（可能缺少管理员权限或被安全软件锁定）";
+    std::string ioErr;
+    if (!WriteFileUtf8(hostsPath, updated, &ioErr)) {
+        std::string msg = "无法写入 hosts 文件（可能缺少管理员权限或被安全软件锁定）";
+        if (!ioErr.empty()) msg += " [" + ioErr + "]";
+        if (errOut) *errOut = msg;
+        LogError("Hosts", msg);
         return false;
     }
-    RunHiddenCommand(L"ipconfig.exe /flushdns");
+    std::string dnsOut;
+    int dnsRc = RunHiddenCommand(L"ipconfig.exe /flushdns", &dnsOut);
+    if (dnsRc != 0) {
+        LogWarn("Hosts", "刷新 DNS 缓存失败 (rc=" + std::to_string(dnsRc) + "): " + dnsOut);
+    }
     return true;
 }
 
-static bool RevertSystemHosts() {
+enum class HostsRevertResult { NotPresent, Reverted, Failed };
+
+static HostsRevertResult RevertSystemHosts(std::string* errOut = nullptr) {
+    std::error_code ec;
     fs::path hostsPath = GetSystemHostsPath();
-    if (!fs::exists(hostsPath)) return false;
+    if (!fs::exists(hostsPath, ec)) return HostsRevertResult::NotPresent;
     std::string current = ReadFileUtf8(hostsPath);
     bool modified = false;
     std::string stripped = StripHostsBlock(current, &modified);
-    if (!modified) return false;
+    if (!modified) return HostsRevertResult::NotPresent;
     while (!stripped.empty() && (stripped.back() == '\r' || stripped.back() == '\n')) {
         stripped.pop_back();
     }
     if (!stripped.empty()) stripped += "\r\n";
-    WriteFileUtf8(hostsPath, stripped);
-    RunHiddenCommand(L"ipconfig.exe /flushdns");
-    return true;
+    std::string ioErr;
+    if (!WriteFileUtf8(hostsPath, stripped, &ioErr)) {
+        std::string msg = "还原写入 hosts 文件失败（可能缺少管理员权限或被安全软件锁定）";
+        if (!ioErr.empty()) msg += " [" + ioErr + "]";
+        if (errOut) *errOut = msg;
+        LogError("Hosts", msg);
+        return HostsRevertResult::Failed;
+    }
+    std::string dnsOut;
+    int dnsRc = RunHiddenCommand(L"ipconfig.exe /flushdns", &dnsOut);
+    if (dnsRc != 0) {
+        LogWarn("Hosts", "还原后刷新 DNS 缓存失败 (rc=" + std::to_string(dnsRc) + "): " + dnsOut);
+    }
+    return HostsRevertResult::Reverted;
 }
 
 // ============================================================================
@@ -1141,6 +1603,28 @@ static bool IsDangerousScanRootW(const std::wstring& rawDir, bool requireAdobeTo
     return false;
 }
 
+static bool IsThirdPartyPluginOrAiAppPathW(const std::wstring& lowerPath) {
+    static const wchar_t* kPluginDirs[] = {
+        L"\\plug-ins\\", L"\\plugins\\",
+        L"\\cep\\extensions\\", L"\\uxp\\plugins\\", L"\\uxp\\extensions\\",
+        L"\\presets\\scripts\\"
+    };
+    for (const wchar_t* d : kPluginDirs) {
+        if (lowerPath.find(d) != std::wstring::npos) return true;
+    }
+    static const wchar_t* kThirdPartyAiTokens[] = {
+        L"pixcake", L"\u50cf\u7d20\u86cb\u7cd5", L"\u86cb\u7cd5",
+        L"startai", L"retouch4me", L"topaz", L"comfyui", L"liblib",
+        L"meitu", L"xingtu", L"imagenomic", L"portraiture",
+        L"nik collection", L"aejuice", L"motion bro", L"mister horse",
+        L"red giant", L"maxon", L"boris fx", L"sapphire"
+    };
+    for (const wchar_t* tok : kThirdPartyAiTokens) {
+        if (lowerPath.find(tok) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
 static bool IsSafeToBlockExecutableW(const std::wstring& rawExePath, bool requireAdobeContext = false) {
     std::wstring norm = NormalizeWindowsPathW(rawExePath);
     if (norm.size() < 7 || norm.size() >= MAX_PATH) return false;
@@ -1148,6 +1632,9 @@ static bool IsSafeToBlockExecutableW(const std::wstring& rawExePath, bool requir
 
     std::wstring low = ToLowerWide(norm);
     if (low.size() < 4 || low.compare(low.size() - 4, 4, L".exe") != 0) return false;
+
+    // Never block third-party PS/PR plugins or standalone AI retouching apps (e.g. PixCake / 像素蛋糕 / StartAI)
+    if (IsThirdPartyPluginOrAiAppPathW(low)) return false;
 
     // Never block anything under C:\Windows
     std::wstring sysRoot = ToLowerWide(NormalizeWindowsPathW(GetEnvVarW(L"SystemRoot")));
@@ -1445,14 +1932,23 @@ static std::vector<std::string> FindAdobeExecutables(const std::vector<std::stri
         }
         fs::recursive_directory_iterator it(rp, fs::directory_options::skip_permission_denied, ec);
         fs::recursive_directory_iterator end;
+        if (ec) {
+            LogWarn("Scanner", "递归扫描目录失败: " + WideToUtf8(rp.wstring()) + " (" + ec.message() + ")");
+            ec.clear();
+            return;
+        }
         while (it != end) {
             std::wstring curLow = ToLowerWide(it->path().wstring());
-            if (curLow.find(L".zaka-disabled") != std::wstring::npos) {
+            if (curLow.find(L".zaka-disabled") != std::wstring::npos ||
+                IsThirdPartyPluginOrAiAppPathW(curLow + L"\\")) {
                 it.disable_recursion_pending();
+                ec.clear();
                 it.increment(ec);
+                if (ec) ec.clear();
                 continue;
             }
-            if (it->is_regular_file(ec)) {
+            ec.clear();
+            if (it->is_regular_file(ec) && !ec) {
                 if (ToLowerWide(it->path().extension().wstring()) == L".exe") {
                     std::wstring norm = NormalizeWindowsPathW(it->path().wstring());
                     if (IsSafeToBlockExecutableW(norm, requireAdobeCtx)) {
@@ -1460,7 +1956,9 @@ static std::vector<std::string> FindAdobeExecutables(const std::vector<std::stri
                     }
                 }
             }
+            ec.clear();
             it.increment(ec);
+            if (ec) ec.clear();
         }
     };
 
@@ -1497,7 +1995,14 @@ static std::wstring BuildFirewallRuleName(const std::string& exePath, bool inbou
             safe += '_';
     }
     if (safe.size() > 110) {
-        safe = safe.substr(safe.size() - 110);
+        uint32_t h = 2166136261u;
+        for (unsigned char c : lower) {
+            h ^= c;
+            h *= 16777619u;
+        }
+        char hexBuf[12];
+        std::snprintf(hexBuf, sizeof(hexBuf), "%08x", h);
+        safe = safe.substr(safe.size() - 101) + "_" + hexBuf;
     }
     return Utf8ToWide(std::string(kRulePrefix) + "-" + dir + "-" + safe);
 }
@@ -1531,7 +2036,10 @@ static bool IsOurFirewallRule(INetFwRule* rule, BSTR* outName = nullptr) {
 static int CountFirewallRules() {
     INetFwPolicy2* pPolicy = nullptr;
     HRESULT hr = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pPolicy);
-    if (FAILED(hr) || !pPolicy) return 0;
+    if (FAILED(hr) || !pPolicy) {
+        LogWarn("Firewall", "统计防火墙规则失败，无法创建 INetFwPolicy2: " + FormatHResult(hr));
+        return 0;
+    }
 
     INetFwRules* pRules = nullptr;
     int count = 0;
@@ -1607,8 +2115,16 @@ static int ClearFirewallRules() {
     }
     // Only invoke netsh fallback if COM failed or residual rules remain (saves ~1s per Apply/Revert)
     if (!comOk || CountFirewallRules() > 0) {
-        RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"Zaka Adobe Block\"");
-        RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"ZakaAdobeBlock\"");
+        if (!comOk) {
+            LogWarn("Firewall", "COM 清理防火墙规则不可用 (" + FormatHResult(hr) + ")，回退使用 netsh 清理");
+        }
+        std::string out1, out2;
+        int rc1 = RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"Zaka Adobe Block\"", &out1);
+        int rc2 = RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=all group=\"ZakaAdobeBlock\"", &out2);
+        if (rc1 != 0 && rc2 != 0 && CountFirewallRules() > 0) {
+            LogError("Firewall", "netsh 清理残留防火墙规则失败 (rc1=" + std::to_string(rc1) + ": " + out1 +
+                     ", rc2=" + std::to_string(rc2) + ": " + out2 + ")");
+        }
     }
     return removed;
 }
@@ -1754,24 +2270,39 @@ static bool AddFirewallBlockRule(const std::string& exePath, bool inbound) {
                 pRules->Release();
                 pPolicy->Release();
                 if (SUCCEEDED(addHr)) return true;
-                if (!appVerified) return false;
+                if (!appVerified) {
+                    LogError("Firewall", "防火墙规则安全校验未通过，已拒绝写入: " + WideToUtf8(exeW));
+                    return false;
+                }
+                LogWarn("Firewall", "COM 写入防火墙规则失败 (" + FormatHResult(addHr) + ")，尝试 netsh 回退: " + WideToUtf8(exeW));
             } else {
+                LogWarn("Firewall", "无法创建 INetFwRule COM 实例，尝试 netsh 回退: " + WideToUtf8(exeW));
                 SysFreeString(bRuleName);
                 pRules->Release();
                 pPolicy->Release();
             }
         } else {
+            LogWarn("Firewall", "无法获取 INetFwRules 集合，尝试 netsh 回退: " + WideToUtf8(exeW));
             pPolicy->Release();
         }
+    } else {
+        LogWarn("Firewall", "无法创建 INetFwPolicy2 (" + FormatHResult(hr) + ")，尝试 netsh 回退: " + WideToUtf8(exeW));
     }
 
     // Fallback to netsh only for strictly verified safe Adobe exe paths
     std::wstring dirFlag = inbound ? L"in" : L"out";
     RunHiddenCommand(L"netsh.exe advfirewall firewall delete rule name=\"" + ruleName + L"\"");
+    std::string netshOut;
     int rc = RunHiddenCommand(L"netsh.exe advfirewall firewall add rule name=\"" + ruleName +
                               L"\" dir=" + dirFlag + L" program=\"" + exeW +
-                              L"\" action=block enable=yes profile=any group=\"Zaka Adobe Block\"");
-    return rc == 0;
+                              L"\" action=block enable=yes profile=any group=\"Zaka Adobe Block\"", &netshOut);
+    if (rc != 0) {
+        LogError("Firewall", "netsh 写入防火墙规则失败 (" + std::string(inbound ? "IN" : "OUT") + ", rc=" +
+                 std::to_string(rc) + "): " + WideToUtf8(exeW) +
+                 (netshOut.empty() ? "" : (" | " + netshOut)));
+        return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -1800,6 +2331,8 @@ static bool IsAdobeService(const std::wstring& name, const std::wstring& display
     std::wstring lp = ToLowerWide(binPath);
     if (IsSelfToolStringW(ln) || IsSelfToolStringW(ld) || IsSelfToolStringW(lp))
         return false;
+    if (IsThirdPartyPluginOrAiAppPathW(ln) || IsThirdPartyPluginOrAiAppPathW(ld) || IsThirdPartyPluginOrAiAppPathW(lp))
+        return false;
     if (ln == L"agsservice" || ln == L"agmservice" || ln == L"adobearmservice" || ln == L"adobeupdateservice")
         return true;
     if (ln.find(L"adobe") != std::wstring::npos ||
@@ -1812,7 +2345,10 @@ static bool IsAdobeService(const std::wstring& name, const std::wstring& display
 static std::vector<ServiceOrTaskInfo> FindAdobeServices() {
     std::vector<ServiceOrTaskInfo> list;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
-    if (!scm) return list;
+    if (!scm) {
+        LogWarn("Services", "OpenSCManagerW 失败: " + FormatWin32Error(GetLastError()));
+        return list;
+    }
 
     DWORD bytesNeeded = 0, servicesReturned = 0, resumeHandle = 0;
     EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
@@ -1899,7 +2435,8 @@ static void TraverseTaskFolder(ITaskFolder* folder, std::vector<ServiceOrTaskInf
                 std::wstring wXmlLow  = ToLowerWide(wXml);
 
                 bool isSelf = IsSelfToolStringW(wNameLow) || IsSelfToolStringW(wPathLow) || IsSelfToolStringW(wXmlLow);
-                bool isAdobe = !isSelf && (
+                bool isThirdParty = IsThirdPartyPluginOrAiAppPathW(wNameLow) || IsThirdPartyPluginOrAiAppPathW(wPathLow) || IsThirdPartyPluginOrAiAppPathW(wXmlLow);
+                bool isAdobe = !isSelf && !isThirdParty && (
                                (wNameLow.find(L"adobe") != std::wstring::npos) ||
                                (wPathLow.find(L"adobe") != std::wstring::npos) ||
                                (wXmlLow.find(L"adobe") != std::wstring::npos));
@@ -1958,10 +2495,12 @@ static void TraverseTaskFolder(ITaskFolder* folder, std::vector<ServiceOrTaskInf
 static std::vector<ServiceOrTaskInfo> FindAdobeTasks() {
     std::vector<ServiceOrTaskInfo> list;
     ITaskService* pService = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, __uuidof(ITaskService), (void**)&pService)) && pService) {
+    HRESULT hr = CoCreateInstance(__uuidof(TaskScheduler), nullptr, CLSCTX_INPROC_SERVER, __uuidof(ITaskService), (void**)&pService);
+    if (SUCCEEDED(hr) && pService) {
         VARIANT empty;
         VariantInit(&empty);
-        if (SUCCEEDED(pService->Connect(empty, empty, empty, empty))) {
+        HRESULT hrConn = pService->Connect(empty, empty, empty, empty);
+        if (SUCCEEDED(hrConn)) {
             ITaskFolder* pRoot = nullptr;
             BSTR bRoot = SysAllocString(L"\\");
             if (SUCCEEDED(pService->GetFolder(bRoot, &pRoot)) && pRoot) {
@@ -1969,8 +2508,12 @@ static std::vector<ServiceOrTaskInfo> FindAdobeTasks() {
                 pRoot->Release();
             }
             SysFreeString(bRoot);
+        } else {
+            LogWarn("Tasks", "连接 TaskScheduler 服务失败: " + FormatHResult(hrConn));
         }
         pService->Release();
+    } else {
+        LogWarn("Tasks", "创建 TaskScheduler COM 实例失败: " + FormatHResult(hr));
     }
     return list;
 }
@@ -2063,14 +2606,15 @@ static std::string SerializeSavedStateJson(const SavedState& newState, const Sav
 }
 
 static SavedState LoadSavedState() {
+    std::error_code ec;
     fs::path p = GetStateFilePath();
-    if (!fs::exists(p)) return SavedState{};
+    if (!fs::exists(p, ec)) return SavedState{};
     return ParseSavedStateJson(ReadFileUtf8(p));
 }
 
-static void SaveAppState(const SavedState& newState) {
+static bool SaveAppState(const SavedState& newState) {
     SavedState existing = LoadSavedState();
-    WriteFileUtf8(GetStateFilePath(), SerializeSavedStateJson(newState, existing));
+    return WriteFileUtf8(GetStateFilePath(), SerializeSavedStateJson(newState, existing));
 }
 
 // ============================================================================
@@ -2091,33 +2635,11 @@ static std::string CurrentTimeIso() {
     return buf;
 }
 
-static fs::path GetCurrentExePath() {
-    wchar_t buf[MAX_PATH * 2] = {0};
-    GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
-    return fs::path(buf);
-}
-
-static fs::path GetLocalFallbackDir() {
-    wchar_t buf[MAX_PATH * 2] = {0};
-    if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH * 2) > 0) {
-        return fs::path(buf) / L"AdobeTools";
-    }
-    if (GetTempPathW(MAX_PATH * 2, buf) > 0) {
-        return fs::path(buf) / L"AdobeTools";
-    }
-    return GetAppDir();
-}
-
 static fs::path GetUpdatesDir() {
     std::error_code ec;
     fs::path primary = GetStateDir() / L"Updates";
-    fs::create_directories(primary, ec);
-    if (!ec) {
-        fs::path probe = primary / L".write_test";
-        if (WriteFileUtf8(probe, "ok")) {
-            fs::remove(probe, ec);
-            return primary;
-        }
+    if (IsDirectoryWritableW(primary)) {
+        return primary;
     }
     fs::path fb = GetLocalFallbackDir() / L"Updates";
     fs::create_directories(fb, ec);
@@ -2125,10 +2647,11 @@ static fs::path GetUpdatesDir() {
 }
 
 static fs::path GetUpdateConfigPathForRead() {
+    std::error_code ec;
     fs::path primary = GetStateDir() / L"update-config.json";
-    if (fs::exists(primary)) return primary;
+    if (fs::exists(primary, ec)) return primary;
     fs::path fb = GetLocalFallbackDir() / L"update-config.json";
-    if (fs::exists(fb)) return fb;
+    if (fs::exists(fb, ec)) return fb;
     return primary;
 }
 
@@ -2295,8 +2818,9 @@ static GitHubProxyNode FindGitHubProxyById(const std::string& id) {
 
 static UpdateConfig LoadUpdateConfig() {
     UpdateConfig cfg;
+    std::error_code ec;
     fs::path p = GetUpdateConfigPathForRead();
-    if (!fs::exists(p)) return cfg;
+    if (!fs::exists(p, ec)) return cfg;
     JsonValue root;
     if (!ParseJson(ReadFileUtf8(p), root) || !root.IsObject()) return cfg;
     cfg.autoCheck = root.Get("autoCheck").AsBool(true);
@@ -2734,33 +3258,41 @@ static bool IsAllowedCloudBlocklistUrl(const std::string& url) {
 
 static bool WinHttpGetString(const std::string& url, const std::wstring& extraHeaders,
                              DWORD& outStatusCode, std::string& outBody, std::string& errOut,
-                             bool allowCloudBlocklist = false, int timeoutMs = 15000) {
+                             bool allowCloudBlocklist = false, int timeoutMs = 15000, bool quietLog = false) {
     outStatusCode = 0;
     outBody.clear();
     if (!(IsAllowedUpdateUrl(url) || (allowCloudBlocklist && IsAllowedCloudBlocklistUrl(url)))) {
         errOut = "请求地址不受信任，已拒绝连接";
+        if (!quietLog) LogError("Network", errOut + ": " + url);
         return false;
     }
     ParsedUrl u;
     if (!CrackUrlUtf8(url, u)) {
         errOut = "更新地址格式无效";
+        if (!quietLog) LogError("Network", errOut + ": " + url);
         return false;
     }
     WinHttpHandle hSess(OpenUpdateSession(timeoutMs));
     if (!hSess) {
+        DWORD le = GetLastError();
         errOut = "无法初始化 WinHTTP 网络会话";
+        if (!quietLog) LogError("Network", errOut + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     WinHttpHandle hConn(WinHttpConnect(hSess, u.host.c_str(), u.port, 0));
     if (!hConn) {
+        DWORD le = GetLastError();
         errOut = "无法连接到更新服务器";
+        if (!quietLog) LogError("Network", errOut + ": " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0;
     WinHttpHandle hReq(WinHttpOpenRequest(hConn, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                           WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags));
     if (!hReq) {
+        DWORD le = GetLastError();
         errOut = "创建网络请求失败";
+        if (!quietLog) LogError("Network", errOut + ": " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     if (!extraHeaders.empty()) {
@@ -2770,6 +3302,7 @@ static bool WinHttpGetString(const std::string& url, const std::wstring& extraHe
         !WinHttpReceiveResponse(hReq, nullptr)) {
         DWORD le = GetLastError();
         errOut = "连接更新服务器失败（错误码 " + std::to_string(le) + "，请检查网络或代理设置）";
+        if (!quietLog) LogError("Network", "GET 失败: " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
 
@@ -2778,13 +3311,29 @@ static bool WinHttpGetString(const std::string& url, const std::wstring& extraHe
                         WINHTTP_HEADER_NAME_BY_INDEX, &outStatusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
     char buf[16384];
-    DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+    while (true) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+            DWORD le = GetLastError();
+            errOut = "读取响应长度失败（错误码 " + std::to_string(le) + "）";
+            if (!quietLog) LogError("Network", "WinHttpQueryDataAvailable 失败: " + url + " (" + FormatWin32Error(le) + ")");
+            return false;
+        }
+        if (avail == 0) break;
         DWORD toRead = std::min<DWORD>(avail, sizeof(buf));
         DWORD readBytes = 0;
-        if (!WinHttpReadData(hReq, buf, toRead, &readBytes) || readBytes == 0) break;
+        if (!WinHttpReadData(hReq, buf, toRead, &readBytes)) {
+            DWORD le = GetLastError();
+            errOut = "读取响应内容中断（错误码 " + std::to_string(le) + "）";
+            if (!quietLog) LogError("Network", "WinHttpReadData 失败: " + url + " (" + FormatWin32Error(le) + ")");
+            return false;
+        }
+        if (readBytes == 0) break;
         outBody.append(buf, readBytes);
         if (outBody.size() > 4 * 1024 * 1024) break;
+    }
+    if (!quietLog && (outStatusCode < 200 || outStatusCode >= 300)) {
+        LogWarn("Network", "HTTP " + std::to_string(outStatusCode) + " <- " + url);
     }
     return true;
 }
@@ -2799,34 +3348,43 @@ static bool WinHttpDownloadToFile(
 {
     if (!IsAllowedUpdateUrl(url)) {
         errOut = "下载地址不受信任，已拒绝下载";
+        LogError("Update", errOut + ": " + url);
         return false;
     }
     ParsedUrl u;
     if (!CrackUrlUtf8(url, u)) {
         errOut = "下载地址格式无效";
+        LogError("Update", errOut + ": " + url);
         return false;
     }
     WinHttpHandle hSess(OpenUpdateSession());
     if (!hSess) {
+        DWORD le = GetLastError();
         errOut = "无法初始化下载会话";
+        LogError("Update", errOut + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     WinHttpHandle hConn(WinHttpConnect(hSess, u.host.c_str(), u.port, 0));
     if (!hConn) {
+        DWORD le = GetLastError();
         errOut = "无法连接下载服务器";
+        LogError("Update", errOut + ": " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0;
     WinHttpHandle hReq(WinHttpOpenRequest(hConn, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                           WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags));
     if (!hReq) {
+        DWORD le = GetLastError();
         errOut = "创建下载请求失败";
+        LogError("Update", errOut + ": " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(hReq, nullptr)) {
         DWORD le = GetLastError();
         errOut = "下载请求失败（错误码 " + std::to_string(le) + "）";
+        LogError("Update", "下载请求失败: " + url + " (" + FormatWin32Error(le) + ")");
         return false;
     }
 
@@ -2836,6 +3394,7 @@ static bool WinHttpDownloadToFile(
                         WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
     if (statusCode < 200 || statusCode >= 300) {
         errOut = "下载服务器返回 HTTP " + std::to_string(statusCode);
+        LogError("Update", errOut + ": " + url);
         return false;
     }
 
@@ -2854,7 +3413,9 @@ static bool WinHttpDownloadToFile(
     if (destPath.has_parent_path()) fs::create_directories(destPath.parent_path(), ec);
     std::ofstream ofs(destPath, std::ios::binary | std::ios::trunc);
     if (!ofs) {
+        DWORD le = GetLastError();
         errOut = "无法创建临时下载文件";
+        LogError("Update", errOut + ": " + WideToUtf8(destPath.wstring()) + " (" + FormatWin32Error(le) + ")");
         return false;
     }
 
@@ -2872,26 +3433,32 @@ static bool WinHttpDownloadToFile(
         }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hReq, &avail)) {
+            DWORD le = GetLastError();
             ofs.close();
             fs::remove(destPath, ec);
             errOut = "下载连接中断";
+            LogError("Update", "下载连接中断: " + url + " (" + FormatWin32Error(le) + ")");
             return false;
         }
         if (avail == 0) break;
         DWORD toRead = std::min<DWORD>(avail, (DWORD)buf.size());
         DWORD readBytes = 0;
         if (!WinHttpReadData(hReq, buf.data(), toRead, &readBytes)) {
+            DWORD le = GetLastError();
             ofs.close();
             fs::remove(destPath, ec);
             errOut = "读取下载数据失败";
+            LogError("Update", "读取下载数据失败: " + url + " (" + FormatWin32Error(le) + ")");
             return false;
         }
         if (readBytes == 0) break;
         ofs.write(buf.data(), (std::streamsize)readBytes);
         if (!ofs.good()) {
+            DWORD le = GetLastError();
             ofs.close();
             fs::remove(destPath, ec);
             errOut = "写入临时更新文件失败（请检查磁盘空间）";
+            LogError("Update", errOut + ": " + WideToUtf8(destPath.wstring()) + " (" + FormatWin32Error(le) + ")");
             return false;
         }
         downloaded += readBytes;
@@ -2912,6 +3479,7 @@ static bool WinHttpDownloadToFile(
     if (totalBytes > 0 && downloaded != totalBytes) {
         fs::remove(destPath, ec);
         errOut = "下载文件大小不完整（已下载 " + std::to_string(downloaded) + " / 预期 " + std::to_string(totalBytes) + " 字节）";
+        LogError("Update", errOut + ": " + url);
         return false;
     }
     if (onProgress) {
@@ -2930,7 +3498,7 @@ static ProxySpeedResult WinHttpProbeProxy(const GitHubProxyNode& node, int timeo
     auto t0 = std::chrono::steady_clock::now();
     DWORD sc = 0;
     std::string body, err;
-    bool ok = WinHttpGetString(probeUrl, L"", sc, body, err, false, timeoutMs);
+    bool ok = WinHttpGetString(probeUrl, L"", sc, body, err, false, timeoutMs, true);
     auto t1 = std::chrono::steady_clock::now();
     r.elapsedMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     r.status = (int)sc;
@@ -3195,6 +3763,7 @@ static bool ApplyDownloadedUpdateWindows(const fs::path& stagingExe, std::string
             DWORD le = GetLastError();
             MoveFileExW(backupExe.wstring().c_str(), currentExe.wstring().c_str(), MOVEFILE_REPLACE_EXISTING);
             errOut = "写入新版本主程序失败（错误码 " + std::to_string(le) + "），已自动回滚原程序";
+            LogError("Update", errOut + " (" + FormatWin32Error(le) + ")");
             return false;
         }
         std::error_code ec;
@@ -3204,10 +3773,12 @@ static bool ApplyDownloadedUpdateWindows(const fs::path& stagingExe, std::string
                             L" \"" + backupExe.wstring() + L"\" --updated-from " + Utf8ToWide(kAppVersion);
         if (!LaunchProcessCommand(currentExe.wstring(), args)) {
             errOut = "新版本已替换完成，但自动拉起失败，请手动重新打开 Adobe Tools.exe";
+            LogError("Update", errOut);
             return false;
         }
         return true;
     }
+    LogWarn("Update", "无法原地重命名主程序 (" + FormatWin32Error(GetLastError()) + ")，切换 PowerShell 辅助脚本替换");
 
     // Fallback: PowerShell UTF-8 BOM helper script if running binary could not be renamed in place
     fs::path psScript = GetUpdatesDir() / L"apply_update.ps1";
@@ -3246,7 +3817,9 @@ static bool ApplyDownloadedUpdateWindows(const fs::path& stagingExe, std::string
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        DWORD le = GetLastError();
         errOut = "无法启动后台替换进程，请前往 GitHub Releases 手动下载更新";
+        LogError("Update", errOut + " (" + FormatWin32Error(le) + ")");
         return false;
     }
     CloseHandle(pi.hThread);
@@ -3271,8 +3844,9 @@ static void HandlePostUpdateCleanup(DWORD oldPid, const std::wstring& oldBackupP
 }
 
 static void CleanupStaleOldBinary() {
+    std::error_code ec;
     fs::path stale = fs::path(GetCurrentExePath().wstring() + L".old");
-    if (fs::exists(stale)) {
+    if (fs::exists(stale, ec)) {
         DeleteFileW(stale.wstring().c_str());
     }
 }
@@ -3678,8 +4252,8 @@ static std::vector<ServiceOrTaskInfo> FindWindowsGenuineComponents() {
     return out;
 }
 
-static void KillAdobeGenuineProcessesWindows() {
-    static const std::set<std::wstring> kTargets = {
+static void KillAdobeGenuineProcessesWindows(bool aiPluginMode = false) {
+    static const std::set<std::wstring> kCoreGenuineTargets = {
         L"adobegcclient.exe",
         L"agsservice.exe",
         L"agmservice.exe",
@@ -3687,14 +4261,16 @@ static void KillAdobeGenuineProcessesWindows() {
         L"adobe_licensing_wf.exe",
         L"adobe_licensing_wf_helper.exe",
         L"adobe_licensing_helper.exe",
+        L"adobeupdateservice.exe",
+        L"adobenotificationclient.exe"
+    };
+    static const std::set<std::wstring> kStrictExtraTargets = {
         L"adobeipcbroker.exe",
         L"ccxprocess.exe",
         L"coresync.exe",
-        L"adobeupdateservice.exe",
         L"creative cloud.exe",
         L"creative cloud helper.exe",
-        L"adobe desktop service.exe",
-        L"adobenotificationclient.exe"
+        L"adobe desktop service.exe"
     };
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnap == INVALID_HANDLE_VALUE) return;
@@ -3705,7 +4281,9 @@ static void KillAdobeGenuineProcessesWindows() {
         do {
             if (pe.th32ProcessID == selfPid || pe.th32ProcessID == 0) continue;
             std::wstring exeLow = ToLowerWide(pe.szExeFile);
-            if (kTargets.count(exeLow)) {
+            bool shouldKill = kCoreGenuineTargets.count(exeLow) > 0 ||
+                              (!aiPluginMode && kStrictExtraTargets.count(exeLow) > 0);
+            if (shouldKill) {
                 HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
                 if (hProc) {
                     TerminateProcess(hProc, 1);
@@ -3717,42 +4295,69 @@ static void KillAdobeGenuineProcessesWindows() {
     CloseHandle(hSnap);
 }
 
-static int DisableWindowsGenuineComponents(std::function<void(const std::string&, const std::string&, bool)> logFn) {
+static int DisableWindowsGenuineComponents(std::function<void(const std::string&, const std::string&, bool)> logFn, int* failedOut = nullptr) {
     int count = 0;
+    int failed = 0;
     std::error_code ec;
     for (const auto& t : GetWindowsGenuineTargets()) {
         fs::path bak(t.path.wstring() + L".zaka-disabled");
+        ec.clear();
         if (!fs::exists(t.path, ec)) continue;
         if (fs::exists(bak, ec)) {
+            ec.clear();
             fs::remove_all(t.path, ec);
             if (!ec) {
                 count++;
                 if (logFn) logFn("OK", "已清理重建的正版弹窗目录: " + t.name, false);
+            } else {
+                failed++;
+                std::string msg = "清理重建的正版弹窗目录失败: " + t.name + " (" + ec.message() + ")";
+                LogError("Genuine", msg + " | " + WideToUtf8(t.path.wstring()));
+                if (logFn) logFn("WARN", msg, false);
             }
         } else {
+            ec.clear();
             fs::rename(t.path, bak, ec);
             if (!ec) {
                 count++;
                 if (logFn) logFn("OK", "已备份并禁用正版弹窗目录: " + t.name, false);
+            } else {
+                failed++;
+                std::string msg = "备份禁用正版弹窗目录失败（可能被进程或杀软占用）: " + t.name + " (" + ec.message() + ")";
+                LogError("Genuine", msg + " | " + WideToUtf8(t.path.wstring()));
+                if (logFn) logFn("WARN", msg, false);
             }
         }
     }
+    if (failedOut) *failedOut = failed;
     return count;
 }
 
-static int RestoreWindowsGenuineComponents(std::function<void(const std::string&, const std::string&, bool)> logFn) {
+static int RestoreWindowsGenuineComponents(std::function<void(const std::string&, const std::string&, bool)> logFn, int* failedOut = nullptr) {
     int count = 0;
+    int failed = 0;
     std::error_code ec;
     for (const auto& t : GetWindowsGenuineTargets()) {
         fs::path bak(t.path.wstring() + L".zaka-disabled");
+        ec.clear();
         if (!fs::exists(bak, ec)) continue;
-        if (fs::exists(t.path, ec)) fs::remove_all(t.path, ec);
+        if (fs::exists(t.path, ec)) {
+            ec.clear();
+            fs::remove_all(t.path, ec);
+        }
+        ec.clear();
         fs::rename(bak, t.path, ec);
         if (!ec) {
             count++;
             if (logFn) logFn("OK", "已恢复正版组件目录: " + t.name, false);
+        } else {
+            failed++;
+            std::string msg = "恢复正版组件目录失败: " + t.name + " (" + ec.message() + ")";
+            LogError("Genuine", msg + " | " + WideToUtf8(t.path.wstring()));
+            if (logFn) logFn("WARN", msg, false);
         }
     }
+    if (failedOut) *failedOut = failed;
     return count;
 }
 
@@ -4038,9 +4643,54 @@ static int RunSelfTestEngine(std::function<void(const std::string&, const std::s
         !HasUncommentedDomainInHosts(sampleHosts, "0.0.0.0");
     check(acrHelperOk, "Camera Raw AI 模型缓存备份路径与 Hosts 阻塞检测逻辑正常");
 
+    // Check 25: Persistent Error Logger write, rotation & tail read
+    bool loggerOk = false;
+    {
+        std::error_code lec;
+        fs::path tmpDir = fs::temp_directory_path(lec) / (L"zaka_errlog_test_" + std::to_wstring(GetCurrentProcessId()));
+        fs::path tmpLog = tmpDir / L"error.log";
+        fs::path tmpRot(tmpLog.wstring() + L".1");
+        fs::remove_all(tmpDir, lec);
+        bool w1 = WriteLogLineToPath(tmpLog, "ERROR", "SelfTest", "第一条测试错误\n含换行", 120);
+        bool w2 = WriteLogLineToPath(tmpLog, "WARN", "SelfTest", "第二条触发日志轮转的告警消息，超过阈值自动归档 .1", 120);
+        bool w3 = WriteLogLineToPath(tmpLog, "ERROR", "SelfTest", "轮转后的最新错误记录", 120);
+        std::string tail = ReadLogTailLines(tmpLog, 10);
+        loggerOk = w1 && w2 && w3 &&
+                   fs::exists(tmpRot, lec) &&
+                   tail.find("[ERROR]") != std::string::npos &&
+                   tail.find("轮转后的最新错误记录") != std::string::npos;
+        fs::remove_all(tmpDir, lec);
+    }
+    check(loggerOk, "持久化错误日志写入、自动轮转 (.1) 与尾部读取正常");
+
+    // Check 26: Full JSON parser edge cases (null fields, escaped quotes) & long firewall rule hash uniqueness
+    JsonValue edgeRoot;
+    bool edgeParsed = ParseJson("{\"cmd\":\"setUpdateConfig\",\"proxyId\":null,\"customProxyUrl\":\"https://gh-proxy.com\",\"content\":\"a \\\"quoted\\\" line\\nline2\"}", edgeRoot);
+    std::string longSuffix(115, 'a');
+    std::wstring ruleA = BuildFirewallRuleName("C:\\DirOne\\" + longSuffix + "\\Photoshop.exe", false);
+    std::wstring ruleB = BuildFirewallRuleName("C:\\DirTwo\\" + longSuffix + "\\Photoshop.exe", false);
+    bool edgeOk = edgeParsed && edgeRoot.IsObject() &&
+                  edgeRoot.Get("cmd").AsString() == "setUpdateConfig" &&
+                  edgeRoot.Get("proxyId").IsNull() &&
+                  edgeRoot.Get("proxyId").AsString("") == "" &&
+                  edgeRoot.Get("customProxyUrl").AsString() == "https://gh-proxy.com" &&
+                  edgeRoot.Get("content").AsString() == "a \"quoted\" line\nline2" &&
+                  ruleA != ruleB;
+    check(edgeOk, "JSON 严格解析（null/转义引号）与超长路径防火墙规则哈希去重正常");
+
+    // Check 27: Third-party plugin / PixCake protection & IPv6 "::" sinkhole (no "::1" loopback pollution)
+    std::string hostsSinkholeBlock = BuildHostsBlock({"activate.adobe.com", "lcs-ulecs.adobe.io"});
+    bool pluginProtectOk =
+        !IsSafeToBlockExecutableW(L"C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\Plug-ins\\PixCake\\PixCakeHelper.exe") &&
+        !IsSafeToBlockExecutableW(L"C:\\Program Files (x86)\\Common Files\\Adobe\\CEP\\extensions\\com.pixcake.ps\\helper.exe") &&
+        !IsSafeToBlockExecutableW(L"D:\\Photoshop\\PixCake\\PixCake.exe") &&
+        (hostsSinkholeBlock.find(":: activate.adobe.com") != std::string::npos) &&
+        (hostsSinkholeBlock.find("::1 ") == std::string::npos);
+    check(pluginProtectOk, "第三方插件目录/像素蛋糕防误伤保护与 hosts IPv6 空地址（不污染 ::1 回环）正常");
+
     if (logFn) {
         logFn(fails == 0 ? "DONE" : "FAIL",
-              fails == 0 ? "SELFTEST_OK — 24 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
+              fails == 0 ? "SELFTEST_OK — 27 项内置逻辑自检全部通过！" : "SELFTEST_FAIL",
               fails == 0);
     }
     return fails;
@@ -4106,8 +4756,10 @@ static void ExecuteAcrModelRepairWorkflow(
             }
         } else {
             if (progFn) progFn(0, "ModelZoo 备份失败");
+            std::string errMsg = "无法重命名 ModelZoo（可能仍被后台进程或杀软占用）：" + WideToUtf8(modelZoo.wstring()) + " (" + ec.message() + ")";
+            LogError("ACR", errMsg);
             if (logFn) {
-                logFn("FAIL", "无法重命名 ModelZoo（可能仍被后台进程或杀软占用）：" + WideToUtf8(modelZoo.wstring()), false);
+                logFn("FAIL", errMsg, false);
             }
             return;
         }
@@ -4142,8 +4794,13 @@ static void ExecuteAcrModelRepairWorkflow(
             std::string stripped = StripHostsBlock(hostsText, &mod);
             if (mod) {
                 auto doms = FilterDomainsForAiPluginMode(GetAdobeDomains());
-                if (WriteFileUtf8(hostsPath, ApplyHostsToString(stripped, doms))) {
+                std::string ioErr;
+                if (WriteFileUtf8(hostsPath, ApplyHostsToString(stripped, doms), &ioErr)) {
                     if (logFn) logFn("OK", "已刷新「AI 插件兼容」hosts 规则，放行 Camera Raw AI 模型下载域名（cdn-ffc / ffc-static-cdn / crs.cr / cc-api-data）", false);
+                } else {
+                    std::string errMsg = "刷新 hosts 以放行 Camera Raw 域名失败：" + ioErr;
+                    LogError("ACR", errMsg);
+                    if (logFn) logFn("ERROR", errMsg, false);
                 }
             }
         } else if (!aiMode) {
@@ -4168,6 +4825,14 @@ static void ExecuteNetworkRepairWorkflow(
     std::function<void(const std::string&, const std::string&, bool)> logFn,
     std::function<void(int, const std::string&)> progFn)
 {
+    if (!IsRunningAsAdmin()) {
+        std::string msg = "当前未以管理员权限运行，无法修复防火墙规则与系统 hosts。请点击「提权重启」后重试。";
+        LogError("NetworkRepair", msg);
+        if (progFn) progFn(0, "缺少管理员权限");
+        if (logFn) logFn("ERROR", msg, false);
+        return;
+    }
+
     if (progFn) progFn(20, "1/3 正在扫描并清除异常防火墙规则...");
     if (logFn) logFn("STEP", "开始执行网络诊断与一键急救", false);
 
@@ -4180,14 +4845,18 @@ static void ExecuteNetworkRepairWorkflow(
 
     if (progFn) progFn(55, "2/3 正在检查系统防火墙默认出站策略...");
     INetFwPolicy2* pPolicy = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pPolicy)) && pPolicy) {
+    HRESULT hrFw = CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2), (void**)&pPolicy);
+    if (SUCCEEDED(hrFw) && pPolicy) {
         NET_FW_PROFILE_TYPE2 profiles[] = { NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC };
         int fixedProfiles = 0;
         for (auto prof : profiles) {
             NET_FW_ACTION outAct = NET_FW_ACTION_ALLOW;
             if (SUCCEEDED(pPolicy->get_DefaultOutboundAction(prof, &outAct)) && outAct == NET_FW_ACTION_BLOCK) {
-                if (SUCCEEDED(pPolicy->put_DefaultOutboundAction(prof, NET_FW_ACTION_ALLOW))) {
+                HRESULT hrPut = pPolicy->put_DefaultOutboundAction(prof, NET_FW_ACTION_ALLOW);
+                if (SUCCEEDED(hrPut)) {
                     fixedProfiles++;
+                } else {
+                    LogError("NetworkRepair", "修复默认出站策略失败: " + FormatHResult(hrPut));
                 }
             }
         }
@@ -4197,6 +4866,10 @@ static void ExecuteNetworkRepairWorkflow(
         } else {
             if (logFn) logFn("OK", "系统防火墙默认出站策略正常（允许出站）", false);
         }
+    } else {
+        std::string msg = "无法访问 Windows 防火墙策略接口 (" + FormatHResult(hrFw) + ")";
+        LogError("NetworkRepair", msg);
+        if (logFn) logFn("WARN", msg, false);
     }
 
     if (progFn) progFn(85, "3/3 正在检查 hosts 完整性并刷新 DNS 缓存...");
@@ -4210,8 +4883,14 @@ static void ExecuteNetworkRepairWorkflow(
             bool aiMode = LoadSavedAiPluginMode();
             auto doms = GetAdobeDomains();
             if (aiMode) doms = FilterDomainsForAiPluginMode(doms);
-            WriteFileUtf8(hostsPath, ApplyHostsToString(stripped, doms));
-            if (logFn) logFn("OK", "已用紧凑格式重写 hosts 屏蔽段（避免 Dnscache 阻塞）", false);
+            std::string ioErr;
+            if (WriteFileUtf8(hostsPath, ApplyHostsToString(stripped, doms), &ioErr)) {
+                if (logFn) logFn("OK", "已用紧凑格式重写 hosts 屏蔽段（避免 Dnscache 阻塞）", false);
+            } else {
+                std::string msg = "重写 hosts 屏蔽段失败：" + ioErr;
+                LogError("NetworkRepair", msg);
+                if (logFn) logFn("ERROR", msg, false);
+            }
         }
     }
     RunHiddenCommand(L"ipconfig.exe /flushdns");
@@ -4232,6 +4911,14 @@ static void ExecuteApplyWorkflow(
     std::function<void(const std::string&, const std::string&, bool)> logFn,
     std::function<void(int, const std::string&)> progFn)
 {
+    if (!IsRunningAsAdmin()) {
+        std::string msg = "当前未以管理员权限运行，无法写入防火墙规则、hosts 或修改系统服务。请点击「提权重启」后再应用。";
+        LogError("Apply", msg);
+        if (progFn) progFn(0, "缺少管理员权限");
+        if (logFn) logFn("ERROR", msg, false);
+        return;
+    }
+
     SaveAiPluginMode(aiPluginMode);
     if (progFn) progFn(5, "1/4 正在扫描本地 Adobe 可执行文件...");
     if (logFn) {
@@ -4270,6 +4957,7 @@ static void ExecuteApplyWorkflow(
     }
 
     int ruleCreated = 0;
+    int ruleFailed = 0;
     for (size_t i = 0; i < targetExes.size(); ++i) {
         int pct = 15 + (int)(((i + 1) * 45) / std::max<size_t>(1, targetExes.size()));
         if (progFn && (i % 5 == 0 || i + 1 == targetExes.size())) {
@@ -4277,10 +4965,17 @@ static void ExecuteApplyWorkflow(
             progFn(pct, "2/4 正在写入防火墙规则 (" + std::to_string(i + 1) + "/" + std::to_string(targetExes.size()) + "): " + fname);
         }
         if (AddFirewallBlockRule(targetExes[i], false)) ruleCreated++;
-        if (includeInbound && AddFirewallBlockRule(targetExes[i], true)) ruleCreated++;
+        else ruleFailed++;
+        if (includeInbound) {
+            if (AddFirewallBlockRule(targetExes[i], true)) ruleCreated++;
+            else ruleFailed++;
+        }
     }
     if (logFn) {
         logFn("OK", "防火墙拦截规则已建立：" + std::to_string(ruleCreated) + " 条" + (includeInbound ? "（出站 + 入站）" : "（出站拦截）"), false);
+        if (ruleFailed > 0) {
+            logFn("WARN", "有 " + std::to_string(ruleFailed) + " 条防火墙规则写入失败（详情已记入 error.log，请检查防火墙服务或安全软件拦截）", false);
+        }
         if (!IsFirewallActiveForCurrentProfile()) {
             logFn("WARN", "检测到当前 Windows 防火墙处于关闭状态（或被第三方杀毒/安全软件接管），仅防火墙规则可能无法生效！已同时依赖 hosts + 正版组件锁定进行保护，建议开启 Windows 防火墙或在代理软件中启用 Mihomo 规则。", false);
         }
@@ -4303,7 +4998,7 @@ static void ExecuteApplyWorkflow(
                       (aiPluginMode ? "（AI 插件兼容模式：已保留账号登录与 AI 服务根域）" : "") + "并刷新 DNS 缓存", false);
             }
         } else {
-            if (logFn) logFn("WARN", "hosts 写入失败：" + err, false);
+            if (logFn) logFn("ERROR", "hosts 写入失败：" + err, false);
         }
     }
 
@@ -4317,7 +5012,7 @@ static void ExecuteApplyWorkflow(
     if (skipServices) {
         if (logFn) logFn("INFO", "已按策略配置跳过服务与计划任务处理", false);
     } else {
-        KillAdobeGenuineProcessesWindows();
+        KillAdobeGenuineProcessesWindows(aiPluginMode);
         auto svcs = FindAdobeServices();
         if (svcs.empty()) {
             if (logFn) logFn("INFO", "当前系统未发现 Adobe 后台服务", false);
@@ -4326,9 +5021,15 @@ static void ExecuteApplyWorkflow(
                 st.services.push_back({s.name, s.startMode});
                 std::wstring wName = Utf8ToWide(s.name);
                 RunHiddenCommand(L"sc.exe stop \"" + wName + L"\"");
-                int rc = RunHiddenCommand(L"sc.exe config \"" + wName + L"\" start= disabled");
-                if (rc == 0 && logFn) {
-                    logFn("OK", "已停用服务: " + s.name + " (" + s.display + ")", false);
+                std::string scOut;
+                int rc = RunHiddenCommand(L"sc.exe config \"" + wName + L"\" start= disabled", &scOut);
+                if (rc == 0) {
+                    if (logFn) logFn("OK", "已停用服务: " + s.name + " (" + s.display + ")", false);
+                } else {
+                    std::string errMsg = "停用服务失败: " + s.name + " (rc=" + std::to_string(rc) +
+                                         (scOut.empty() ? "" : (": " + scOut.substr(0, 160))) + ")";
+                    LogError("Services", errMsg);
+                    if (logFn) logFn("WARN", errMsg, false);
                 }
             }
         }
@@ -4342,9 +5043,15 @@ static void ExecuteApplyWorkflow(
                 std::string full = t.display;
                 if (full.empty() || full.back() != '\\') full += "\\";
                 full += t.name;
-                int rc = RunHiddenCommand(L"schtasks.exe /Change /TN \"" + Utf8ToWide(full) + L"\" /DISABLE");
-                if (rc == 0 && logFn) {
-                    logFn("OK", "已禁用计划任务: " + full, false);
+                std::string taskOut;
+                int rc = RunHiddenCommand(L"schtasks.exe /Change /TN \"" + Utf8ToWide(full) + L"\" /DISABLE", &taskOut);
+                if (rc == 0) {
+                    if (logFn) logFn("OK", "已禁用计划任务: " + full, false);
+                } else {
+                    std::string errMsg = "禁用计划任务失败: " + full + " (rc=" + std::to_string(rc) +
+                                         (taskOut.empty() ? "" : (": " + taskOut.substr(0, 160))) + ")";
+                    LogError("Tasks", errMsg);
+                    if (logFn) logFn("WARN", errMsg, false);
                 }
             }
         }
@@ -4352,7 +5059,9 @@ static void ExecuteApplyWorkflow(
         DisableWindowsGenuineComponents(logFn);
     }
 
-    SaveAppState(st);
+    if (!SaveAppState(st) && logFn) {
+        logFn("WARN", "保存状态文件 state.json 失败，后续还原可能无法自动恢复服务原始启动方式", false);
+    }
     if (progFn) progFn(100, aiPluginMode ? "AI 插件兼容防弹窗已生效！" : "三层断网拦截已全面生效！");
     if (logFn) {
         logFn("DONE", "搞定！" + std::string(aiPluginMode ? "[AI 插件兼容模式] " : "[彻底断网模式] ") +
@@ -4365,18 +5074,39 @@ static void ExecuteRevertWorkflow(
     std::function<void(const std::string&, const std::string&, bool)> logFn,
     std::function<void(int, const std::string&)> progFn)
 {
+    if (!IsRunningAsAdmin()) {
+        std::string msg = "当前未以管理员权限运行，无法还原防火墙规则、hosts 或恢复系统服务。请点击「提权重启」后再还原。";
+        LogError("Revert", msg);
+        if (progFn) progFn(0, "缺少管理员权限");
+        if (logFn) logFn("ERROR", msg, false);
+        return;
+    }
+
+    bool anyFailure = false;
     if (progFn) progFn(20, "1/4 正在删除防火墙拦截规则...");
     if (logFn) logFn("STEP", "1/4 删除 Windows 防火墙拦截规则", false);
 
     int removed = ClearFirewallRules();
     int left = CountFirewallRules();
-    if (logFn) logFn("OK", "已删除规则 " + std::to_string(removed) + " 条，剩余 " + std::to_string(left) + " 条", false);
+    if (left > 0) {
+        anyFailure = true;
+        std::string msg = "已删除规则 " + std::to_string(removed) + " 条，但仍有 " + std::to_string(left) + " 条规则未能删除";
+        LogError("Revert", msg);
+        if (logFn) logFn("WARN", msg, false);
+    } else if (logFn) {
+        logFn("OK", "已删除规则 " + std::to_string(removed) + " 条，剩余 0 条", false);
+    }
 
     if (progFn) progFn(50, "2/4 正在还原系统 hosts 文件...");
     if (logFn) logFn("STEP", "2/4 还原系统 hosts 文件", false);
 
-    if (RevertSystemHosts()) {
+    std::string hostsErr;
+    HostsRevertResult hres = RevertSystemHosts(&hostsErr);
+    if (hres == HostsRevertResult::Reverted) {
         if (logFn) logFn("OK", "已从 hosts 中完整剥离 Adobe 屏蔽段并刷新 DNS", false);
+    } else if (hres == HostsRevertResult::Failed) {
+        anyFailure = true;
+        if (logFn) logFn("ERROR", hostsErr, false);
     } else {
         if (logFn) logFn("INFO", "hosts 中未包含屏蔽块，无需改动", false);
     }
@@ -4390,8 +5120,17 @@ static void ExecuteRevertWorkflow(
         std::wstring scMode = L"demand";
         if (mode == "auto" || mode == "automatic") scMode = L"auto";
         else if (mode == "disabled") scMode = L"disabled";
-        RunHiddenCommand(L"sc.exe config \"" + Utf8ToWide(kv.first) + L"\" start= " + scMode);
-        if (logFn) logFn("OK", "已恢复服务启动类型: " + kv.first + " -> " + kv.second, false);
+        std::string scOut;
+        int rc = RunHiddenCommand(L"sc.exe config \"" + Utf8ToWide(kv.first) + L"\" start= " + scMode, &scOut);
+        if (rc == 0) {
+            if (logFn) logFn("OK", "已恢复服务启动类型: " + kv.first + " -> " + kv.second, false);
+        } else {
+            anyFailure = true;
+            std::string errMsg = "恢复服务启动类型失败: " + kv.first + " (rc=" + std::to_string(rc) +
+                                 (scOut.empty() ? "" : (": " + scOut.substr(0, 160))) + ")";
+            LogError("Revert", errMsg);
+            if (logFn) logFn("WARN", errMsg, false);
+        }
     }
 
     for (const auto& t : st.tasks) {
@@ -4402,20 +5141,35 @@ static void ExecuteRevertWorkflow(
         std::string full = path;
         if (full.empty() || full.back() != '\\') full += "\\";
         full += name;
-        RunHiddenCommand(L"schtasks.exe /Change /TN \"" + Utf8ToWide(full) + L"\" /ENABLE");
-        if (logFn) logFn("OK", "已恢复计划任务: " + full, false);
+        std::string taskOut;
+        int rc = RunHiddenCommand(L"schtasks.exe /Change /TN \"" + Utf8ToWide(full) + L"\" /ENABLE", &taskOut);
+        if (rc == 0) {
+            if (logFn) logFn("OK", "已恢复计划任务: " + full, false);
+        } else {
+            anyFailure = true;
+            std::string errMsg = "恢复计划任务失败: " + full + " (rc=" + std::to_string(rc) +
+                                 (taskOut.empty() ? "" : (": " + taskOut.substr(0, 160))) + ")";
+            LogError("Revert", errMsg);
+            if (logFn) logFn("WARN", errMsg, false);
+        }
     }
 
-    RestoreWindowsGenuineComponents(logFn);
+    int genuineFailed = 0;
+    RestoreWindowsGenuineComponents(logFn, &genuineFailed);
+    if (genuineFailed > 0) anyFailure = true;
 
     if (progFn) progFn(95, "4/4 正在清理状态文件...");
     std::error_code ec;
-    if (fs::exists(GetStateFilePath(), ec)) {
-        fs::remove(GetStateFilePath(), ec);
+    if (!anyFailure) {
+        if (fs::exists(GetStateFilePath(), ec)) {
+            fs::remove(GetStateFilePath(), ec);
+        }
+        if (progFn) progFn(100, "已全部还原至拦截前状态！");
+        if (logFn) logFn("DONE", "已全部还原完毕。如像素蛋糕等修图软件在还原前曾处于后台运行状态导致打不开，请在任务管理器结束其残留后台进程后重新打开。", true);
+    } else {
+        if (progFn) progFn(100, "部分项还原失败，请查看错误日志");
+        if (logFn) logFn("WARN", "部分项还原失败，已保留 state.json 以便修复权限/关闭安全软件拦截后重试（详情请打开错误日志）。", false);
     }
-
-    if (progFn) progFn(100, "已全部还原至拦截前状态！");
-    if (logFn) logFn("DONE", "已全部还原完毕。", true);
 }
 
 // ============================================================================
@@ -4457,6 +5211,13 @@ static void PostJsonToUI(const std::string& jsonUtf8) {
 }
 
 static void SendLogToUI(const std::string& tag, const std::string& text, bool highlight = false) {
+    std::string up = tag;
+    std::transform(up.begin(), up.end(), up.begin(), [](unsigned char c) { return (char)std::toupper(c); });
+    if (up == "ERROR" || up == "FAIL") {
+        LogError("UI-Log", text);
+    } else if (up == "WARN") {
+        LogWarn("UI-Log", text);
+    }
     std::ostringstream oss;
     oss << "{\"type\":\"log\",\"tag\":\"" << JsonEscape(tag)
         << "\",\"text\":\"" << JsonEscape(text)
@@ -4533,61 +5294,93 @@ static void SpawnSpeedTestProxiesAsync() {
     if (g_speedTestBusy.exchange(true)) return;
     PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":true,\"results\":[]}}");
     std::thread([]() {
-        std::string fastestId;
-        auto results = SpeedTestGitHubProxiesSync(true, &fastestId);
-        UpdateConfig cfg = LoadUpdateConfig();
-        std::ostringstream oss;
-        oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
-            << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
-            << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
-            << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
-            << "\"results\":[";
-        for (size_t i = 0; i < results.size(); ++i) {
-            const auto& r = results[i];
-            oss << "{\"id\":\"" << JsonEscape(r.id)
-                << "\",\"label\":\"" << JsonEscape(r.label)
-                << "\",\"ok\":" << (r.ok ? "true" : "false")
-                << ",\"elapsedMs\":" << r.elapsedMs
-                << ",\"status\":" << r.status
-                << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
-                << (i + 1 < results.size() ? "," : "");
+        ScopedAtomicReset guard(g_speedTestBusy);
+        try {
+            std::string fastestId;
+            auto results = SpeedTestGitHubProxiesSync(true, &fastestId);
+            UpdateConfig cfg = LoadUpdateConfig();
+            std::ostringstream oss;
+            oss << "{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,"
+                << "\"fastestId\":\"" << JsonEscape(fastestId) << "\","
+                << "\"proxyMode\":\"" << JsonEscape(cfg.proxyMode) << "\","
+                << "\"lastFastProxyId\":\"" << JsonEscape(cfg.lastFastProxyId) << "\","
+                << "\"results\":[";
+            for (size_t i = 0; i < results.size(); ++i) {
+                const auto& r = results[i];
+                oss << "{\"id\":\"" << JsonEscape(r.id)
+                    << "\",\"label\":\"" << JsonEscape(r.label)
+                    << "\",\"ok\":" << (r.ok ? "true" : "false")
+                    << ",\"elapsedMs\":" << r.elapsedMs
+                    << ",\"status\":" << r.status
+                    << ",\"error\":\"" << JsonEscape(r.error) << "\"}"
+                    << (i + 1 < results.size() ? "," : "");
+            }
+            oss << "]}}";
+            PostJsonToUI(oss.str());
+            if (!fastestId.empty()) {
+                SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
+            } else {
+                SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
+            }
+        } catch (const std::exception& e) {
+            LogError("ProxySpeedTest", std::string("测速线程异常: ") + e.what());
+            PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,\"fastestId\":\"\",\"results\":[]}}");
+            SendLogToUI("ERROR", std::string("GitHub 加速节点测速异常：") + e.what(), false);
+        } catch (...) {
+            LogError("ProxySpeedTest", "测速线程发生未知异常");
+            PostJsonToUI("{\"type\":\"proxySpeedTest\",\"data\":{\"running\":false,\"fastestId\":\"\",\"results\":[]}}");
+            SendLogToUI("ERROR", "GitHub 加速节点测速发生未知异常", false);
         }
-        oss << "]}}";
-        PostJsonToUI(oss.str());
-        if (!fastestId.empty()) {
-            SendLogToUI("OK", "GitHub 加速节点测速完成，最快节点：" + fastestId, false);
-        } else {
-            SendLogToUI("WARN", "GitHub 加速节点测速未发现可用镜像，将尝试直连或请配置自定义代理", false);
-        }
-        g_speedTestBusy = false;
     }).detach();
 }
 
 static void SpawnCheckUpdateAsync(bool silent) {
     if (g_updateBusy.exchange(true)) return;
     std::thread([silent]() {
-        UpdateStateSnapshot checkingSnap;
-        checkingSnap.state = "checking";
-        checkingSnap.silent = silent;
-        checkingSnap.currentVersion = kAppVersion;
-        checkingSnap.config = LoadUpdateConfig();
-        checkingSnap.message = "正在检查更新...";
-        PostUpdateStateToUI(checkingSnap);
+        ScopedAtomicReset guard(g_updateBusy);
+        try {
+            UpdateStateSnapshot checkingSnap;
+            checkingSnap.state = "checking";
+            checkingSnap.silent = silent;
+            checkingSnap.currentVersion = kAppVersion;
+            checkingSnap.config = LoadUpdateConfig();
+            checkingSnap.message = "正在检查更新...";
+            PostUpdateStateToUI(checkingSnap);
 
-        UpdateStateSnapshot result;
-        UpdateReleaseInfo rel;
-        CheckForUpdatesSync(silent, result, rel);
-        {
-            std::lock_guard<std::mutex> lock(g_updateMutex);
-            if (!rel.tagName.empty()) g_cachedRelease = rel;
-        }
-        PostUpdateStateToUI(result);
+            UpdateStateSnapshot result;
+            UpdateReleaseInfo rel;
+            CheckForUpdatesSync(silent, result, rel);
+            {
+                std::lock_guard<std::mutex> lock(g_updateMutex);
+                if (!rel.tagName.empty()) g_cachedRelease = rel;
+            }
+            PostUpdateStateToUI(result);
 
-        if (!silent || result.state == "available") {
-            std::string tag = (result.state == "error") ? "WARN" : (result.state == "available" ? "OK" : "INFO");
-            SendLogToUI(tag, "自动更新检查：" + result.message, false);
+            if (!silent || result.state == "available") {
+                std::string tag = (result.state == "error") ? "WARN" : (result.state == "available" ? "OK" : "INFO");
+                SendLogToUI(tag, "自动更新检查：" + result.message, false);
+            }
+        } catch (const std::exception& e) {
+            LogError("Update", std::string("检查更新线程异常: ") + e.what());
+            UpdateStateSnapshot errSnap;
+            errSnap.state = "error";
+            errSnap.silent = silent;
+            errSnap.currentVersion = kAppVersion;
+            errSnap.config = LoadUpdateConfig();
+            errSnap.message = std::string("检查更新时发生内部异常：") + e.what();
+            PostUpdateStateToUI(errSnap);
+            SendLogToUI("ERROR", errSnap.message, false);
+        } catch (...) {
+            LogError("Update", "检查更新线程发生未知异常");
+            UpdateStateSnapshot errSnap;
+            errSnap.state = "error";
+            errSnap.silent = silent;
+            errSnap.currentVersion = kAppVersion;
+            errSnap.config = LoadUpdateConfig();
+            errSnap.message = "检查更新时发生未知内部异常";
+            PostUpdateStateToUI(errSnap);
+            SendLogToUI("ERROR", errSnap.message, false);
         }
-        g_updateBusy = false;
     }).detach();
 }
 
@@ -4613,149 +5406,165 @@ static void SpawnDownloadUpdateAsync() {
     }
 
     std::thread([rel, baseSnap]() mutable {
-        UpdateConfig cfg = LoadUpdateConfig();
-        baseSnap.config = cfg;
-        baseSnap.silent = false;
-        baseSnap.state = "downloading";
-        baseSnap.progress = 0;
-        baseSnap.downloadedBytes = 0;
-        baseSnap.totalBytes = rel.assetSize;
-        baseSnap.speedBps = 0;
-        if (cfg.proxyMode == "auto" && cfg.lastFastProxyId.empty()) {
-            baseSnap.message = "正在自动优选最快的 GitHub 加速节点...";
-            PostUpdateStateToUI(baseSnap);
-        }
-        auto proxyChain = ResolveUpdateProxyChain(cfg, cfg.proxyMode == "auto");
-        cfg = LoadUpdateConfig();
-        baseSnap.config = cfg;
-
-        fs::path stagingPath = GetUpdatesDir() / L"AdobeTools_update.exe";
-        std::string err;
-        bool dlOk = false;
-        GitHubProxyNode winnerProxy = FindGitHubProxyById("direct");
-
-        for (size_t pi = 0; pi < proxyChain.size(); ++pi) {
-            if (g_updateCancel.load()) break;
-            const auto& proxy = proxyChain[pi];
-            std::string dlUrl = ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl);
-            baseSnap.proxyId = proxy.id;
-            baseSnap.proxyLabel = proxy.label;
+        ScopedAtomicReset guard(g_updateBusy);
+        try {
+            UpdateConfig cfg = LoadUpdateConfig();
+            baseSnap.config = cfg;
+            baseSnap.silent = false;
+            baseSnap.state = "downloading";
             baseSnap.progress = 0;
             baseSnap.downloadedBytes = 0;
+            baseSnap.totalBytes = rel.assetSize;
             baseSnap.speedBps = 0;
-            std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
-            baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
-            PostUpdateStateToUI(baseSnap);
-            SendLogToUI("STEP", "开始通过 " + viaTag + " 下载新版本 v" + rel.version + " (" + rel.assetName + ")", false);
-
-            std::string tryErr;
-            bool ok = WinHttpDownloadToFile(
-                dlUrl,
-                stagingPath,
-                rel.assetSize,
-                g_updateCancel,
-                [&](int64_t downloaded, int64_t total, int64_t speedBps) {
-                    baseSnap.state = "downloading";
-                    baseSnap.downloadedBytes = downloaded;
-                    baseSnap.totalBytes = total;
-                    baseSnap.speedBps = speedBps;
-                    baseSnap.progress = (total > 0) ? (int)std::min<int64_t>(99, (downloaded * 100) / total) : 50;
-                    baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
-                    PostUpdateStateToUI(baseSnap);
-                },
-                tryErr);
-            if (ok && VerifyWindowsPeFile(stagingPath, tryErr)) {
-                dlOk = true;
-                winnerProxy = proxy;
-                if (cfg.proxyMode == "auto" && proxy.id != "custom" && proxy.id != "direct") {
-                    cfg.lastFastProxyId = proxy.id;
-                    SaveUpdateConfig(cfg);
-                    baseSnap.config = cfg;
-                }
-                break;
+            if (cfg.proxyMode == "auto" && cfg.lastFastProxyId.empty()) {
+                baseSnap.message = "正在自动优选最快的 GitHub 加速节点...";
+                PostUpdateStateToUI(baseSnap);
             }
-            std::error_code ec;
-            fs::remove(stagingPath, ec);
-            err = tryErr;
-            if (g_updateCancel.load()) break;
-            if (pi + 1 < proxyChain.size()) {
-                SendLogToUI("WARN", viaTag + " 下载失败（" + tryErr + "），自动切换备用节点重试...", false);
-            }
-        }
+            auto proxyChain = ResolveUpdateProxyChain(cfg, cfg.proxyMode == "auto");
+            cfg = LoadUpdateConfig();
+            baseSnap.config = cfg;
 
-        if (!dlOk) {
-            if (g_updateCancel.load()) {
-                baseSnap.state = "available";
+            fs::path stagingPath = GetUpdatesDir() / L"AdobeTools_update.exe";
+            std::string err;
+            bool dlOk = false;
+            GitHubProxyNode winnerProxy = FindGitHubProxyById("direct");
+
+            for (size_t pi = 0; pi < proxyChain.size(); ++pi) {
+                if (g_updateCancel.load()) break;
+                const auto& proxy = proxyChain[pi];
+                std::string dlUrl = ApplyGitHubProxyUrl(rel.assetUrl, proxy.baseUrl);
+                baseSnap.proxyId = proxy.id;
+                baseSnap.proxyLabel = proxy.label;
                 baseSnap.progress = 0;
                 baseSnap.downloadedBytes = 0;
                 baseSnap.speedBps = 0;
-                baseSnap.message = "已取消下载更新";
-                SendLogToUI("INFO", "已取消更新下载", false);
-            } else {
-                baseSnap.state = "error";
-                baseSnap.message = err.empty() ? "所有加速镜像与直连均下载失败" : err;
-                SendLogToUI("WARN", "下载更新失败：" + baseSnap.message, false);
-            }
-            PostUpdateStateToUI(baseSnap);
-            g_updateBusy = false;
-            return;
-        }
+                std::string viaTag = proxy.baseUrl.empty() ? "GitHub 直连" : ("代理 " + proxy.label);
+                baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
+                PostUpdateStateToUI(baseSnap);
+                SendLogToUI("STEP", "开始通过 " + viaTag + " 下载新版本 v" + rel.version + " (" + rel.assetName + ")", false);
 
-        // Verify PE & optional SHA-256 (prefer direct GitHub for independent checksum verification, then proxy fallback)
-        baseSnap.state = "verifying";
-        baseSnap.progress = 100;
-        baseSnap.message = "正在校验文件完整性与数字结构...";
-        PostUpdateStateToUI(baseSnap);
-
-        if (!rel.checksumAssetUrl.empty()) {
-            std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
-            if (!winnerProxy.baseUrl.empty()) {
-                sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, winnerProxy.baseUrl));
-            }
-            for (const auto& sumUrl : sumUrls) {
-                DWORD sumStatus = 0;
-                std::string sumBody, sumErr;
-                if (WinHttpGetString(sumUrl, L"", sumStatus, sumBody, sumErr, false, 8000) && sumStatus >= 200 && sumStatus < 300) {
-                    std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
-                    if (!expected.empty()) {
-                        std::string actual;
-                        if (!ComputeFileSha256Hex(stagingPath, actual) || actual != expected) {
-                            std::error_code ec;
-                            fs::remove(stagingPath, ec);
-                            baseSnap.state = "error";
-                            baseSnap.message = "SHA-256 完整性校验失败，已中止更新以保护系统安全";
-                            PostUpdateStateToUI(baseSnap);
-                            SendLogToUI("WARN", baseSnap.message, false);
-                            g_updateBusy = false;
-                            return;
-                        }
-                        SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
-                        break;
+                std::string tryErr;
+                bool ok = WinHttpDownloadToFile(
+                    dlUrl,
+                    stagingPath,
+                    rel.assetSize,
+                    g_updateCancel,
+                    [&](int64_t downloaded, int64_t total, int64_t speedBps) {
+                        baseSnap.state = "downloading";
+                        baseSnap.downloadedBytes = downloaded;
+                        baseSnap.totalBytes = total;
+                        baseSnap.speedBps = speedBps;
+                        baseSnap.progress = (total > 0) ? (int)std::min<int64_t>(99, (downloaded * 100) / total) : 50;
+                        baseSnap.message = "正在通过 " + viaTag + " 下载 " + rel.assetName + "...";
+                        PostUpdateStateToUI(baseSnap);
+                    },
+                    tryErr);
+                if (ok && VerifyWindowsPeFile(stagingPath, tryErr)) {
+                    dlOk = true;
+                    winnerProxy = proxy;
+                    if (cfg.proxyMode == "auto" && proxy.id != "custom" && proxy.id != "direct") {
+                        cfg.lastFastProxyId = proxy.id;
+                        SaveUpdateConfig(cfg);
+                        baseSnap.config = cfg;
                     }
+                    break;
+                }
+                std::error_code ec;
+                fs::remove(stagingPath, ec);
+                err = tryErr;
+                if (g_updateCancel.load()) break;
+                if (pi + 1 < proxyChain.size()) {
+                    SendLogToUI("WARN", viaTag + " 下载失败（" + tryErr + "），自动切换备用节点重试...", false);
                 }
             }
-        }
 
-        baseSnap.state = "installing";
-        baseSnap.message = "正在替换程序并重启至 v" + rel.version + "...";
-        PostUpdateStateToUI(baseSnap);
-        SendLogToUI("STEP", "校验通过，正在替换可执行文件并重启...", false);
+            if (!dlOk) {
+                if (g_updateCancel.load()) {
+                    baseSnap.state = "available";
+                    baseSnap.progress = 0;
+                    baseSnap.downloadedBytes = 0;
+                    baseSnap.speedBps = 0;
+                    baseSnap.message = "已取消下载更新";
+                    SendLogToUI("INFO", "已取消更新下载", false);
+                } else {
+                    baseSnap.state = "error";
+                    baseSnap.message = err.empty() ? "所有加速镜像与直连均下载失败" : err;
+                    SendLogToUI("ERROR", "下载更新失败：" + baseSnap.message, false);
+                }
+                PostUpdateStateToUI(baseSnap);
+                return;
+            }
 
-        if (!ApplyDownloadedUpdateWindows(stagingPath, err)) {
-            baseSnap.state = "error";
-            baseSnap.message = err;
+            // Verify PE & optional SHA-256 (prefer direct GitHub for independent checksum verification, then proxy fallback)
+            baseSnap.state = "verifying";
+            baseSnap.progress = 100;
+            baseSnap.message = "正在校验文件完整性与数字结构...";
             PostUpdateStateToUI(baseSnap);
-            SendLogToUI("WARN", "应用更新失败：" + err, false);
-            g_updateBusy = false;
-            return;
-        }
 
-        SendLogToUI("DONE", "更新就绪，正在重启至 v" + rel.version, true);
-        Sleep(320);
-        if (g_hWnd) {
-            PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+            if (!rel.checksumAssetUrl.empty()) {
+                std::vector<std::string> sumUrls = { rel.checksumAssetUrl };
+                if (!winnerProxy.baseUrl.empty()) {
+                    sumUrls.push_back(ApplyGitHubProxyUrl(rel.checksumAssetUrl, winnerProxy.baseUrl));
+                }
+                bool checksumVerified = false;
+                for (const auto& sumUrl : sumUrls) {
+                    DWORD sumStatus = 0;
+                    std::string sumBody, sumErr;
+                    if (WinHttpGetString(sumUrl, L"", sumStatus, sumBody, sumErr, false, 8000) && sumStatus >= 200 && sumStatus < 300) {
+                        std::string expected = ParseExpectedSha256(sumBody, rel.assetName);
+                        if (!expected.empty()) {
+                            std::string actual;
+                            if (!ComputeFileSha256Hex(stagingPath, actual) || actual != expected) {
+                                std::error_code ec;
+                                fs::remove(stagingPath, ec);
+                                baseSnap.state = "error";
+                                baseSnap.message = "SHA-256 完整性校验失败，已中止更新以保护系统安全";
+                                PostUpdateStateToUI(baseSnap);
+                                SendLogToUI("ERROR", baseSnap.message + " (expected=" + expected + ", actual=" + actual + ")", false);
+                                return;
+                            }
+                            SendLogToUI("OK", "SHA-256 校验通过：" + actual.substr(0, 16) + "...", false);
+                            checksumVerified = true;
+                            break;
+                        }
+                    }
+                }
+                if (!checksumVerified) {
+                    SendLogToUI("WARN", "未能拉取 SHA256SUMS.txt 校验清单，已基于 PE 可执行文件结构校验继续安装", false);
+                }
+            }
+
+            baseSnap.state = "installing";
+            baseSnap.message = "正在替换程序并重启至 v" + rel.version + "...";
+            PostUpdateStateToUI(baseSnap);
+            SendLogToUI("STEP", "校验通过，正在替换可执行文件并重启...", false);
+
+            if (!ApplyDownloadedUpdateWindows(stagingPath, err)) {
+                baseSnap.state = "error";
+                baseSnap.message = err;
+                PostUpdateStateToUI(baseSnap);
+                SendLogToUI("ERROR", "应用更新失败：" + err, false);
+                return;
+            }
+
+            SendLogToUI("DONE", "更新就绪，正在重启至 v" + rel.version, true);
+            Sleep(320);
+            if (g_hWnd) {
+                PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
+            }
+        } catch (const std::exception& e) {
+            LogError("Update", std::string("下载更新线程异常: ") + e.what());
+            baseSnap.state = "error";
+            baseSnap.message = std::string("更新过程发生内部异常：") + e.what();
+            PostUpdateStateToUI(baseSnap);
+            SendLogToUI("ERROR", baseSnap.message, false);
+        } catch (...) {
+            LogError("Update", "下载更新线程发生未知异常");
+            baseSnap.state = "error";
+            baseSnap.message = "更新过程发生未知内部异常";
+            PostUpdateStateToUI(baseSnap);
+            SendLogToUI("ERROR", baseSnap.message, false);
         }
-        g_updateBusy = false;
     }).detach();
 }
 
@@ -4777,8 +5586,9 @@ static std::string BuildStatusJsonPayload() {
     bool fwSvc = IsFirewallServiceRunning();
     bool fwActiveProfile = IsFirewallActiveForCurrentProfile();
     int fwRules = CountFirewallRules();
+    std::error_code ec;
     bool hostsOn = HostsHasBlock(ReadFileUtf8(GetSystemHostsPath()));
-    bool hostsBackup = fs::exists(GetHostsBackupPath());
+    bool hostsBackup = fs::exists(GetHostsBackupPath(), ec);
     auto domains = GetAdobeDomains();
     size_t cloudCount = CountCloudDomainsCached();
     auto exes = FindAdobeExecutables(extraCopy);
@@ -4834,6 +5644,8 @@ static std::string BuildStatusJsonPayload() {
     oss << "\"taskTotal\":" << taskTotal << ",";
     oss << "\"taskDisabled\":" << taskDisabled << ",";
     oss << "\"lastApplied\":\"" << JsonEscape(saved.created.empty() ? "尚无记录" : saved.created) << "\",";
+    oss << "\"errorLogPath\":\"" << JsonEscape(WideToUtf8(GetErrorLogPath().wstring())) << "\",";
+    oss << "\"errorLogSize\":" << GetErrorLogFileSize() << ",";
     oss << "\"customDomainsText\":\"" << JsonEscape(customDomainsText) << "\",";
 
     oss << "\"extraPaths\":[";
@@ -4868,23 +5680,31 @@ static std::string BuildStatusJsonPayload() {
 
 static void SpawnRefreshAsync(bool logSummary, bool isPreviewInit = false) {
     std::thread([logSummary, isPreviewInit]() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        SendProgressToUI(0, "扫描完成");
-        std::string payload = BuildStatusJsonPayload();
-        PostJsonToUI(payload);
+        ScopedComInit comInit(COINIT_MULTITHREADED);
+        try {
+            SendProgressToUI(0, "扫描完成");
+            std::string payload = BuildStatusJsonPayload();
+            PostJsonToUI(payload);
+        } catch (const std::exception& e) {
+            LogError("Refresh", std::string("状态刷新线程异常: ") + e.what());
+            SendLogToUI("ERROR", std::string("扫描状态时发生异常：") + e.what(), false);
+        } catch (...) {
+            LogError("Refresh", "状态刷新线程发生未知异常");
+            SendLogToUI("ERROR", "扫描状态时发生未知异常", false);
+        }
 
         if (isPreviewInit) {
             if (g_hWnd) PostMessageW(g_hWnd, WM_PREVIEW_READY, 0, 0);
         }
-        CoUninitialize();
     }).detach();
 }
 
 static std::string LoadHtmlContent() {
     // 1. Prefer embedded RCDATA resource 101 so auto-updated single-file binaries always load matching UI
+    std::error_code ec;
     if (g_devUiMode) {
         fs::path diskHtml = GetAppDir() / L"src\\ui.html";
-        if (fs::exists(diskHtml)) {
+        if (fs::exists(diskHtml, ec)) {
             std::string s = ReadFileUtf8(diskHtml);
             if (!s.empty()) return s;
         }
@@ -4900,11 +5720,12 @@ static std::string LoadHtmlContent() {
         }
     }
     fs::path diskHtml = GetAppDir() / L"src\\ui.html";
-    if (fs::exists(diskHtml)) {
+    if (fs::exists(diskHtml, ec)) {
         std::string s = ReadFileUtf8(diskHtml);
         if (!s.empty()) return s;
     }
-    return "<html><body style='background:#090b10;color:white;'>Failed to load UI resource</body></html>";
+    LogError("UI", "无法加载内嵌 RCDATA(101) 或本地 src\\ui.html 页面资源");
+    return "<html><body style='background:#090b10;color:white;font-family:sans-serif;padding:24px;'>Failed to load UI resource. Check error.log for details.</body></html>";
 }
 
 static void HandleFolderPicker() {
@@ -4942,8 +5763,18 @@ static void HandleFolderPicker() {
     }
 }
 
+static void NotifyWorkerBusyToUI() {
+    PostJsonToUI("{\"type\":\"busy\",\"message\":\"当前有其他任务正在执行，请稍候完成后再试\"}");
+    SendLogToUI("WARN", "当前有其他任务正在执行，请稍候完成后再试", false);
+}
+
 static void HandleWebMessage(const std::string& jsonMsg) {
-    std::string cmd = JsonGetString(jsonMsg, "cmd");
+    JsonValue root;
+    if (!ParseJson(jsonMsg, root) || !root.IsObject()) {
+        LogError("IPC", "收到无法解析的 UI 消息 JSON: " + jsonMsg.substr(0, 200));
+        return;
+    }
+    std::string cmd = root.Get("cmd").AsString();
 
     if (cmd == "init") {
         SpawnRefreshAsync(true, !g_previewBasePng.empty());
@@ -4959,12 +5790,18 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         SendLogToUI("INFO", "已清空自定义扫描目录", false);
         SpawnRefreshAsync(false);
     } else if (cmd == "saveDomains") {
-        std::string content = JsonGetString(jsonMsg, "content");
-        WriteFileUtf8(GetCustomDomainsPath(), content);
-        SendLogToUI("OK", "已保存自定义域名配置: adobe-domains.txt", false);
+        std::string content = root.Get("content").AsString();
+        std::string ioErr;
+        if (WriteFileUtf8(GetCustomDomainsPath(), content, &ioErr)) {
+            SendLogToUI("OK", "已保存自定义域名配置: adobe-domains.txt", false);
+            PostJsonToUI("{\"type\":\"domainsSaved\",\"ok\":true}");
+        } else {
+            SendLogToUI("ERROR", "保存自定义域名配置失败: " + ioErr, false);
+            PostJsonToUI("{\"type\":\"domainsSaved\",\"ok\":false,\"error\":\"" + JsonEscape(ioErr) + "\"}");
+        }
         SpawnRefreshAsync(false);
     } else if (cmd == "locateFile") {
-        std::string path = JsonGetString(jsonMsg, "path");
+        std::string path = root.Get("path").AsString();
         if (!path.empty()) {
             std::wstring arg = L"/select,\"" + Utf8ToWide(path) + L"\"";
             ShellExecuteW(g_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
@@ -4973,22 +5810,59 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         std::wstring dir = GetSystemHostsPath().parent_path().wstring();
         ShellExecuteW(g_hWnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == "openStateDir") {
+        std::error_code ec;
         fs::path sd = GetStateDir();
-        if (!fs::exists(sd)) {
-            std::error_code ec;
+        if (!fs::exists(sd, ec)) {
             fs::create_directories(sd, ec);
         }
         ShellExecuteW(g_hWnd, L"open", sd.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "openErrorLog") {
+        fs::path logPath = GetErrorLogPath();
+        std::error_code ec;
+        if (!fs::exists(logPath, ec)) {
+            LogSessionBanner("GUI");
+        }
+        HINSTANCE hi = ShellExecuteW(g_hWnd, L"open", logPath.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)hi <= 32) {
+            std::wstring arg = L"/select,\"" + logPath.wstring() + L"\"";
+            ShellExecuteW(g_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        }
+    } else if (cmd == "openLogDir") {
+        fs::path logDir = GetErrorLogPath().parent_path();
+        std::error_code ec;
+        fs::create_directories(logDir, ec);
+        ShellExecuteW(g_hWnd, L"open", logDir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "clearErrorLog") {
+        if (ClearErrorLogFile()) {
+            SendLogToUI("INFO", "已清空持久化错误日志文件: " + WideToUtf8(GetErrorLogPath().wstring()), false);
+            PostJsonToUI("{\"type\":\"errorLogCleared\",\"ok\":true}");
+            SpawnRefreshAsync(false);
+        } else {
+            SendLogToUI("ERROR", "清空错误日志文件失败（可能被其他程序占用）", false);
+        }
+    } else if (cmd == "logClientError") {
+        std::string source = root.Get("source").AsString("UI");
+        std::string msg = root.Get("message").AsString();
+        std::string stack = root.Get("stack").AsString();
+        if (!msg.empty()) {
+            std::string full = msg;
+            if (!stack.empty()) full += " | stack: " + stack.substr(0, 600);
+            LogError("UI:" + source, full);
+        }
     } else if (cmd == "openUrl") {
-        std::string url = JsonGetString(jsonMsg, "url");
+        std::string url = root.Get("url").AsString();
         if (url.rfind("https://", 0) == 0 || url.rfind("http://", 0) == 0) {
             ShellExecuteW(g_hWnd, L"open", Utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         }
     } else if (cmd == "relaunchAdmin") {
         wchar_t exeBuf[MAX_PATH * 2] = {0};
         GetModuleFileNameW(nullptr, exeBuf, MAX_PATH * 2);
-        if ((INT_PTR)ShellExecuteW(g_hWnd, L"runas", exeBuf, nullptr, nullptr, SW_SHOWNORMAL) > 32) {
+        HINSTANCE hi = ShellExecuteW(g_hWnd, L"runas", exeBuf, nullptr, nullptr, SW_SHOWNORMAL);
+        if ((INT_PTR)hi > 32) {
             PostQuitMessage(0);
+        } else {
+            LogWarn("Admin", "提权重启取消或失败 (ShellExecute=" + std::to_string((INT_PTR)hi) + ")");
+            SendLogToUI("WARN", "提权重启被取消或失败", false);
         }
     } else if (cmd == "windowDrag") {
         ReleaseCapture();
@@ -5001,74 +5875,116 @@ static void HandleWebMessage(const std::string& jsonMsg) {
     } else if (cmd == "windowClose") {
         PostMessageW(g_hWnd, WM_CLOSE, 0, 0);
     } else if (cmd == "selftest") {
-        if (g_workerBusy.exchange(true)) return;
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
         std::thread([]() {
-            SendLogToUI("STEP", "开始运行内置 24 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤与 Camera Raw 修复自检：", false);
-            int fails = RunSelfTestEngine(SendLogToUI);
-            SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (24/24 PASS)" : "自检发现异常");
-            PostJsonToUI(BuildStatusJsonPayload());
-            g_workerBusy = false;
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                SendLogToUI("STEP", "开始运行内置 27 项 Hosts、自动更新、GitHub 代理、Mihomo、安全过滤、Camera Raw 修复、第三方插件防误伤与错误日志自检：", false);
+                int fails = RunSelfTestEngine(SendLogToUI);
+                SendProgressToUI(100, fails == 0 ? "内置自检全部通过 (27/27 PASS)" : "自检发现异常");
+                PostJsonToUI(BuildStatusJsonPayload());
+            } catch (const std::exception& e) {
+                LogError("SelfTest", std::string("自检线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("内置自检发生异常：") + e.what(), false);
+                PostJsonToUI(BuildStatusJsonPayload());
+            } catch (...) {
+                LogError("SelfTest", "自检线程发生未知异常");
+                SendLogToUI("ERROR", "内置自检发生未知异常", false);
+                PostJsonToUI(BuildStatusJsonPayload());
+            }
         }).detach();
     } else if (cmd == "repairNetwork") {
-        if (g_workerBusy.exchange(true)) return;
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
         std::thread([]() {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ExecuteNetworkRepairWorkflow(SendLogToUI, SendProgressToUI);
-            PostJsonToUI(BuildStatusJsonPayload());
-            CoUninitialize();
-            g_workerBusy = false;
-        }).detach();
-    } else if (cmd == "repairAcrModels") {
-        if (g_workerBusy.exchange(true)) return;
-        std::thread([]() {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ExecuteAcrModelRepairWorkflow(SendLogToUI, SendProgressToUI);
-            PostJsonToUI(BuildStatusJsonPayload());
-            CoUninitialize();
-            g_workerBusy = false;
-        }).detach();
-    } else if (cmd == "syncCloudDomains") {
-        if (g_workerBusy.exchange(true)) return;
-        std::thread([]() {
-            SendLogToUI("STEP", "正在同步最新云端防弹窗域名库 (a-dove-is-dumb，自动走 GitHub 加速代理且仅限 Adobe 域名)...", false);
-            SendProgressToUI(40, "正在同步最新云端 Adobe 防弹窗域名库...");
-            size_t count = 0;
-            std::string src, err;
-            if (SyncCloudBlocklistSync(count, src, err)) {
-                SendProgressToUI(100, "云端防弹窗域名库同步完成");
-                SendLogToUI("DONE", "已从 " + src + " 同步 " + std::to_string(count) + " 个 Adobe 动态防弹窗域名（请点「重新应用拦截」写入 hosts）", true);
-                PostJsonToUI("{\"type\":\"cloudDomainsSynced\",\"count\":" + std::to_string(count) + "}");
-            } else {
-                SendProgressToUI(0, "同步失败");
-                SendLogToUI("WARN", "同步云端防弹窗域名库失败：" + err, false);
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                ExecuteNetworkRepairWorkflow(SendLogToUI, SendProgressToUI);
+            } catch (const std::exception& e) {
+                LogError("NetworkRepair", std::string("网络急救线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("网络急救发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("NetworkRepair", "网络急救线程发生未知异常");
+                SendLogToUI("ERROR", "网络急救发生未知异常", false);
             }
             PostJsonToUI(BuildStatusJsonPayload());
-            g_workerBusy = false;
+        }).detach();
+    } else if (cmd == "repairAcrModels") {
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
+        std::thread([]() {
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                ExecuteAcrModelRepairWorkflow(SendLogToUI, SendProgressToUI);
+            } catch (const std::exception& e) {
+                LogError("ACR", std::string("ACR 模型修复线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("Camera Raw 模型修复发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("ACR", "ACR 模型修复线程发生未知异常");
+                SendLogToUI("ERROR", "Camera Raw 模型修复发生未知异常", false);
+            }
+            PostJsonToUI(BuildStatusJsonPayload());
+        }).detach();
+    } else if (cmd == "syncCloudDomains") {
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
+        std::thread([]() {
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                SendLogToUI("STEP", "正在同步最新云端防弹窗域名库 (a-dove-is-dumb，自动走 GitHub 加速代理且仅限 Adobe 域名)...", false);
+                SendProgressToUI(40, "正在同步最新云端 Adobe 防弹窗域名库...");
+                size_t count = 0;
+                std::string src, err;
+                if (SyncCloudBlocklistSync(count, src, err)) {
+                    SendProgressToUI(100, "云端防弹窗域名库同步完成");
+                    SendLogToUI("DONE", "已从 " + src + " 同步 " + std::to_string(count) + " 个 Adobe 动态防弹窗域名（请点「重新应用拦截」写入 hosts）", true);
+                    PostJsonToUI("{\"type\":\"cloudDomainsSynced\",\"count\":" + std::to_string(count) + "}");
+                } else {
+                    SendProgressToUI(0, "同步失败");
+                    SendLogToUI("ERROR", "同步云端防弹窗域名库失败：" + err, false);
+                }
+            } catch (const std::exception& e) {
+                LogError("CloudSync", std::string("云端域名同步线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("同步云端防弹窗域名库发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("CloudSync", "云端域名同步线程发生未知异常");
+                SendLogToUI("ERROR", "同步云端防弹窗域名库发生未知异常", false);
+            }
+            PostJsonToUI(BuildStatusJsonPayload());
         }).detach();
     } else if (cmd == "exportMihomoRules") {
-        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", LoadSavedAiPluginMode());
+        bool aiPluginMode = root.Get("aiPluginMode").AsBool(LoadSavedAiPluginMode());
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
         std::thread([extraCopy, aiPluginMode]() {
-            fs::path outDir;
-            std::string err;
-            if (ExportMihomoRulesToDisk(extraCopy, outDir, err, aiPluginMode)) {
-                std::string dirUtf8 = WideToUtf8(outDir.wstring());
-                SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + dirUtf8, false);
-                PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(dirUtf8) + "\"}");
-                std::wstring arg = L"/select,\"" + (outDir / L"adobe-block.yaml").wstring() + L"\"";
-                ShellExecuteW(g_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
-            } else {
-                SendLogToUI("WARN", "导出 Mihomo 规则集失败：" + err, false);
+            try {
+                fs::path outDir;
+                std::string err;
+                if (ExportMihomoRulesToDisk(extraCopy, outDir, err, aiPluginMode)) {
+                    std::string dirUtf8 = WideToUtf8(outDir.wstring());
+                    SendLogToUI("OK", std::string("已导出 Mihomo 防侧漏规则集") + (aiPluginMode ? "（AI 插件兼容模式）" : "（彻底断网模式）") + "至: " + dirUtf8, false);
+                    PostJsonToUI("{\"type\":\"mihomoExported\",\"path\":\"" + JsonEscape(dirUtf8) + "\"}");
+                    std::wstring arg = L"/select,\"" + (outDir / L"adobe-block.yaml").wstring() + L"\"";
+                    ShellExecuteW(g_hWnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+                } else {
+                    SendLogToUI("ERROR", "导出 Mihomo 规则集失败：" + err, false);
+                }
+            } catch (const std::exception& e) {
+                LogError("Mihomo", std::string("导出规则异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("导出 Mihomo 规则集异常：") + e.what(), false);
+            } catch (...) {
+                LogError("Mihomo", "导出规则发生未知异常");
+                SendLogToUI("ERROR", "导出 Mihomo 规则集发生未知异常", false);
             }
         }).detach();
     } else if (cmd == "speedTestProxies") {
         SpawnSpeedTestProxiesAsync();
     } else if (cmd == "checkUpdate") {
-        bool silent = JsonGetBool(jsonMsg, "silent", false);
+        bool silent = root.Get("silent").AsBool(false);
         SpawnCheckUpdateAsync(silent);
     } else if (cmd == "downloadUpdate") {
         SpawnDownloadUpdateAsync();
@@ -5076,22 +5992,31 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         g_updateCancel = true;
     } else if (cmd == "setUpdateConfig") {
         UpdateConfig cfg = LoadUpdateConfig();
-        if (jsonMsg.find("\"autoCheck\"") != std::string::npos) {
-            cfg.autoCheck = JsonGetBool(jsonMsg, "autoCheck", cfg.autoCheck);
+        if (root.objVal.count("autoCheck") > 0) {
+            cfg.autoCheck = root.Get("autoCheck").AsBool(cfg.autoCheck);
         }
-        if (jsonMsg.find("\"ignoredVersion\"") != std::string::npos) {
-            cfg.ignoredVersion = JsonGetString(jsonMsg, "ignoredVersion");
+        if (root.objVal.count("ignoredVersion") > 0) {
+            cfg.ignoredVersion = root.Get("ignoredVersion").AsString("");
         }
-        if (jsonMsg.find("\"proxyMode\"") != std::string::npos) {
-            std::string pm = ToLowerAscii(Trim(JsonGetString(jsonMsg, "proxyMode")));
+        if (root.objVal.count("proxyMode") > 0) {
+            std::string pm = ToLowerAscii(Trim(root.Get("proxyMode").AsString("")));
             if (pm == "auto" || pm == "manual" || pm == "custom" || pm == "direct") cfg.proxyMode = pm;
         }
-        if (jsonMsg.find("\"proxyId\"") != std::string::npos) {
-            cfg.proxyId = Trim(JsonGetString(jsonMsg, "proxyId"));
+        if (root.objVal.count("proxyId") > 0) {
+            cfg.proxyId = Trim(root.Get("proxyId").AsString(""));
         }
-        if (jsonMsg.find("\"customProxyUrl\"") != std::string::npos) {
-            std::string rawCustom = Trim(JsonGetString(jsonMsg, "customProxyUrl"));
-            cfg.customProxyUrl = rawCustom.empty() ? "" : NormalizeProxyBaseUrl(rawCustom);
+        if (root.objVal.count("customProxyUrl") > 0) {
+            std::string rawCustom = Trim(root.Get("customProxyUrl").AsString(""));
+            if (rawCustom.empty()) {
+                cfg.customProxyUrl.clear();
+            } else {
+                std::string norm = NormalizeProxyBaseUrl(rawCustom);
+                if (!norm.empty()) {
+                    cfg.customProxyUrl = norm;
+                } else {
+                    SendLogToUI("WARN", "自定义镜像地址格式无效，已忽略：" + rawCustom, false);
+                }
+            }
         }
         SaveUpdateConfig(cfg);
         UpdateStateSnapshot snap;
@@ -5106,31 +6031,45 @@ static void HandleWebMessage(const std::string& jsonMsg) {
         }
         PostUpdateStateToUI(snap);
     } else if (cmd == "apply") {
-        if (g_workerBusy.exchange(true)) return;
-        bool skipHosts = JsonGetBool(jsonMsg, "skipHosts", false);
-        bool skipServices = JsonGetBool(jsonMsg, "skipServices", false);
-        bool includeInbound = JsonGetBool(jsonMsg, "includeInbound", false);
-        bool aiPluginMode = JsonGetBool(jsonMsg, "aiPluginMode", false);
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
+        bool skipHosts = root.Get("skipHosts").AsBool(false);
+        bool skipServices = root.Get("skipServices").AsBool(false);
+        bool includeInbound = root.Get("includeInbound").AsBool(false);
+        bool aiPluginMode = root.Get("aiPluginMode").AsBool(false);
         std::vector<std::string> extraCopy;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             extraCopy = g_extraPaths;
         }
         std::thread([extraCopy, skipHosts, skipServices, includeInbound, aiPluginMode]() {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ExecuteApplyWorkflow(extraCopy, skipHosts, skipServices, includeInbound, aiPluginMode, SendLogToUI, SendProgressToUI);
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                ExecuteApplyWorkflow(extraCopy, skipHosts, skipServices, includeInbound, aiPluginMode, SendLogToUI, SendProgressToUI);
+            } catch (const std::exception& e) {
+                LogError("Apply", std::string("应用拦截线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("应用拦截时发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("Apply", "应用拦截线程发生未知异常");
+                SendLogToUI("ERROR", "应用拦截时发生未知异常", false);
+            }
             PostJsonToUI(BuildStatusJsonPayload());
-            CoUninitialize();
-            g_workerBusy = false;
         }).detach();
     } else if (cmd == "revert") {
-        if (g_workerBusy.exchange(true)) return;
+        if (g_workerBusy.exchange(true)) { NotifyWorkerBusyToUI(); return; }
         std::thread([]() {
-            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-            ExecuteRevertWorkflow(SendLogToUI, SendProgressToUI);
+            ScopedAtomicReset guard(g_workerBusy);
+            ScopedComInit comInit(COINIT_MULTITHREADED);
+            try {
+                ExecuteRevertWorkflow(SendLogToUI, SendProgressToUI);
+            } catch (const std::exception& e) {
+                LogError("Revert", std::string("还原线程异常: ") + e.what());
+                SendLogToUI("ERROR", std::string("还原配置时发生异常：") + e.what(), false);
+            } catch (...) {
+                LogError("Revert", "还原线程发生未知异常");
+                SendLogToUI("ERROR", "还原配置时发生未知异常", false);
+            }
             PostJsonToUI(BuildStatusJsonPayload());
-            CoUninitialize();
-            g_workerBusy = false;
         }).detach();
     }
 }
@@ -5193,23 +6132,51 @@ static void AdvancePreviewCapture() {
     }
 }
 
-static void InitWebView2(HWND hWnd) {
-    fs::path cacheDir = GetStateDir() / L"WebView2Cache";
-    std::error_code ec;
-    fs::create_directories(cacheDir, ec);
+static void ShowWebView2InitFailure(HWND hWnd, const std::string& stage, HRESULT hr) {
+    std::string detail = stage + " 失败: " + FormatHResult(hr);
+    LogError("WebView2", detail);
+    std::wstring msg =
+        L"无法初始化界面引擎 (Microsoft Edge WebView2)。\n\n"
+        L"错误阶段：" + Utf8ToWide(stage) + L"\n"
+        L"错误代码：" + Utf8ToWide(FormatHResult(hr)) + L"\n"
+        L"错误日志：" + GetErrorLogPath().wstring() + L"\n\n"
+        L"常见原因：系统缺少 WebView2 Runtime 或缓存目录被安全软件拦截。\n"
+        L"建议安装 Microsoft Edge WebView2 Runtime 后重试（也可使用命令行参数如 status / apply / revert）。";
+    MessageBoxW(hWnd, msg.c_str(), L"Adobe Tools - 界面初始化失败", MB_OK | MB_ICONERROR);
+    PostMessageW(hWnd, WM_CLOSE, 0, 0);
+}
 
-    CreateCoreWebView2EnvironmentWithOptions(
+static fs::path ResolveWebView2CacheDir() {
+    fs::path primary = GetStateDir() / L"WebView2Cache";
+    if (IsDirectoryWritableW(primary)) return primary;
+    fs::path fb = GetLocalFallbackDir() / L"WebView2Cache";
+    std::error_code ec;
+    fs::create_directories(fb, ec);
+    LogWarn("WebView2", "ProgramData 缓存目录不可写，已自动回退至: " + WideToUtf8(fb.wstring()));
+    return fb;
+}
+
+static void InitWebView2(HWND hWnd) {
+    fs::path cacheDir = ResolveWebView2CacheDir();
+
+    HRESULT envCallHr = CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
         cacheDir.wstring().c_str(),
         nullptr,
         new ComCallback2<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(
             [hWnd](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
-                if (FAILED(hr) || !env) return hr;
-                env->CreateCoreWebView2Controller(
+                if (FAILED(hr) || !env) {
+                    ShowWebView2InitFailure(hWnd, "CreateCoreWebView2EnvironmentCompleted", FAILED(hr) ? hr : E_FAIL);
+                    return hr;
+                }
+                HRESULT ctrlCallHr = env->CreateCoreWebView2Controller(
                     hWnd,
                     new ComCallback2<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
                         [hWnd](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
-                            if (FAILED(hr2) || !ctrl) return hr2;
+                            if (FAILED(hr2) || !ctrl) {
+                                ShowWebView2InitFailure(hWnd, "CreateCoreWebView2ControllerCompleted", FAILED(hr2) ? hr2 : E_FAIL);
+                                return hr2;
+                            }
                             g_controller = ctrl;
                             g_controller->AddRef();
 
@@ -5238,11 +6205,34 @@ static void InitWebView2(HWND hWnd) {
                                             if (SUCCEEDED(args->TryGetWebMessageAsString(&pszMsg)) && pszMsg) {
                                                 std::string msgUtf8 = WideToUtf8(pszMsg);
                                                 CoTaskMemFree(pszMsg);
-                                                HandleWebMessage(msgUtf8);
+                                                try {
+                                                    HandleWebMessage(msgUtf8);
+                                                } catch (const std::exception& e) {
+                                                    LogError("IPC", std::string("处理前端消息异常: ") + e.what());
+                                                    SendLogToUI("ERROR", std::string("处理界面请求异常：") + e.what(), false);
+                                                } catch (...) {
+                                                    LogError("IPC", "处理前端消息发生未知异常");
+                                                    SendLogToUI("ERROR", "处理界面请求发生未知异常", false);
+                                                }
                                             }
                                             return S_OK;
                                         }),
                                     &token);
+
+                                EventRegistrationToken failToken;
+                                g_webview->add_ProcessFailed(
+                                    new ComCallback2<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*>(
+                                        [](ICoreWebView2* sender, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                                            COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED;
+                                            if (args) args->get_ProcessFailedKind(&kind);
+                                            LogError("WebView2", "WebView2 渲染/子进程异常退出 kind=" + std::to_string((int)kind));
+                                            if (sender && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) {
+                                                std::wstring htmlW = Utf8ToWide(LoadHtmlContent());
+                                                sender->NavigateToString(htmlW.c_str());
+                                            }
+                                            return S_OK;
+                                        }),
+                                    &failToken);
 
                                 RECT rc;
                                 GetClientRect(hWnd, &rc);
@@ -5251,11 +6241,19 @@ static void InitWebView2(HWND hWnd) {
 
                                 std::wstring htmlW = Utf8ToWide(LoadHtmlContent());
                                 g_webview->NavigateToString(htmlW.c_str());
+                            } else {
+                                ShowWebView2InitFailure(hWnd, "get_CoreWebView2", E_POINTER);
                             }
                             return S_OK;
                         }));
+                if (FAILED(ctrlCallHr)) {
+                    ShowWebView2InitFailure(hWnd, "CreateCoreWebView2Controller", ctrlCallHr);
+                }
                 return S_OK;
             }));
+    if (FAILED(envCallHr)) {
+        ShowWebView2InitFailure(hWnd, "CreateCoreWebView2EnvironmentWithOptions", envCallHr);
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -5322,9 +6320,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             for (UINT i = 0; i < count; ++i) {
                 wchar_t pathBuf[MAX_PATH * 2] = {0};
                 if (DragQueryFileW(hDrop, i, pathBuf, MAX_PATH * 2) > 0) {
+                    std::error_code ec;
                     fs::path p(pathBuf);
-                    if (fs::is_regular_file(p)) p = p.parent_path();
-                    if (fs::is_directory(p)) {
+                    if (fs::is_regular_file(p, ec)) p = p.parent_path();
+                    if (fs::is_directory(p, ec)) {
                         std::wstring normW = NormalizeWindowsPathW(p.wstring());
                         if (IsDangerousScanRootW(normW, false)) {
                             SendLogToUI("WARN", "已忽略磁盘根目录或系统目录：" + WideToUtf8(normW) + "（请拖入具体的 Adobe 文件夹）", false);
@@ -5390,10 +6389,29 @@ static int RunCliAction(const std::string& action, const std::vector<std::string
     SetConsoleOutputCP(CP_UTF8);
 
     auto cliLog = [](const std::string& tag, const std::string& text, bool) {
+        if (tag == "ERROR" || tag == "FAIL") LogError("CLI", text);
+        else if (tag == "WARN") LogWarn("CLI", text);
         std::string line = "  [" + tag + "] " + text + "\r\n";
         DWORD written = 0;
         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), (DWORD)line.size(), &written, nullptr);
     };
+
+    if (action == "error-log" || action == "log-path") {
+        fs::path lp = GetErrorLogPath();
+        std::ostringstream oss;
+        oss << "\r\n  错误日志文件：" << WideToUtf8(lp.wstring()) << "\r\n";
+        std::string tail = ReadLogTailLines(lp, 30);
+        if (tail.empty()) {
+            oss << "  （当前暂无记录）\r\n\r\n";
+        } else {
+            oss << "  ------------------------------------------------------------\r\n"
+                << tail << "\r\n";
+        }
+        std::string out = oss.str();
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), out.data(), (DWORD)out.size(), &written, nullptr);
+        return 0;
+    }
 
     if (action == "selftest") {
         int fails = RunSelfTestEngine([](const std::string& tag, const std::string& text, bool) {
@@ -5561,6 +6579,7 @@ static int RunCliAction(const std::string& action, const std::vector<std::string
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
+    InstallCrashHandlers();
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     int argc = 0;
@@ -5576,10 +6595,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             std::string lower = ToLowerAscii(arg);
             while (!lower.empty() && (lower[0] == '-' || lower[0] == '/')) lower.erase(0, 1);
 
+            std::error_code dirEc;
             if (lower == "apply" || lower == "apply-ai" || lower == "revert" || lower == "status" || lower == "selftest" ||
                 lower == "check-update" || lower == "update" || lower == "export-mihomo" || lower == "export-mihomo-ai" ||
                 lower == "sync-domains" || lower == "repair-network" || lower == "repair-acr-models" ||
-                lower == "reset-acr-models" || lower == "speedtest-proxies") {
+                lower == "reset-acr-models" || lower == "speedtest-proxies" || lower == "error-log" || lower == "log-path") {
                 cliAction = lower;
             } else if (lower == "gui-preview" && i + 1 < argc) {
                 g_previewBasePng = argv[++i];
@@ -5592,12 +6612,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 postUpdateOldPath = argv[++i];
             } else if (lower == "updated-from" && i + 1 < argc) {
                 g_justUpdatedFrom = WideToUtf8(argv[++i]);
-            } else if (fs::is_directory(argW)) {
+            } else if (fs::is_directory(argW, dirEc) && !dirEc) {
                 g_extraPaths.push_back(arg);
             }
         }
         LocalFree(argv);
     }
+
+    LogSessionBanner(cliAction.empty() ? "GUI" : ("CLI:" + cliAction));
 
     if (postUpdatePid != 0 || !postUpdateOldPath.empty()) {
         HandlePostUpdateCleanup(postUpdatePid, postUpdateOldPath);

@@ -86,7 +86,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Run 13-point native selftest before packaging
+# Run 27-point native selftest before packaging
 "$BIN_PATH" selftest
 
 # Ad-hoc sign so Apple Silicon macOS executes cleanly
