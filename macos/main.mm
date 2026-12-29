@@ -35,7 +35,7 @@
 
 namespace fs = std::filesystem;
 
-static const char* kAppVersion             = "2.3.2";
+static const char* kAppVersion             = "2.3.3";
 static const char* kGitHubRepo             = "Rita6333/Adobe-Tools";
 static const char* kDefaultUpdateApiUrl    = "https://api.github.com/repos/Rita6333/Adobe-Tools/releases/latest";
 static const char* kDefaultReleasesPageUrl = "https://github.com/Rita6333/Adobe-Tools/releases";
